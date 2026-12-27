@@ -1,8 +1,10 @@
 import * as THREE from 'three';
 import { InputManager } from './InputManager.ts';
+import { TrickTracker } from './TrickTracker.ts';
 import { PhysicsWorld } from '../physics/PhysicsWorld.ts';
 import { SceneManager } from '../render/SceneManager.ts';
 import { TelemetryHUD } from '../ui/TelemetryHUD.ts';
+import { EngineAudio } from '../audio/EngineAudio.ts';
 
 const MAX_FRAME_DELTA = 0.05; // cap at 50 ms to avoid spiral of death
 
@@ -11,10 +13,13 @@ export class Engine {
   private readonly input: InputManager;
   private readonly sceneManager: SceneManager;
   private readonly hud: TelemetryHUD;
+  private readonly tricks = new TrickTracker();
+  private readonly audio: EngineAudio;
 
   private rafId: number | null = null;
   private lastTimeMs = 0;
   private accumulator = 0;
+  private dustCooldown = 0;
   private fps = 60;
   private fpsFrames = 0;
   private fpsTimer = 0;
@@ -32,11 +37,13 @@ export class Engine {
     input: InputManager,
     sceneManager: SceneManager,
     hud: TelemetryHUD,
+    audio: EngineAudio,
   ) {
     this.physics = physics;
     this.input = input;
     this.sceneManager = sceneManager;
     this.hud = hud;
+    this.audio = audio;
 
     this.syncSnapshotsFromPhysics(true);
     this.sceneManager.snapCamera(this.currPos, this.currQuat);
@@ -46,8 +53,13 @@ export class Engine {
     const physics = await PhysicsWorld.create();
     const input = new InputManager();
     const sceneManager = new SceneManager(container, physics.terrain);
-    const hud = new TelemetryHUD(container);
-    return new Engine(physics, input, sceneManager, hud);
+    const audio = new EngineAudio();
+    const hud = new TelemetryHUD(
+      container,
+      () => audio.toggle(),
+      audio.isEnabled(),
+    );
+    return new Engine(physics, input, sceneManager, hud, audio);
   }
 
   start(): void {
@@ -76,9 +88,13 @@ export class Engine {
 
     if (inputState.restartPressed) {
       this.physics.restartCourse();
+      this.tricks.onRestart();
+      this.sceneManager.particles.clear();
       this.snapToCurrentState();
     } else if (inputState.resetPressed) {
       this.physics.respawnAtCheckpoint();
+      this.tricks.onRespawn();
+      this.sceneManager.particles.clear();
       this.snapToCurrentState();
     }
 
@@ -89,8 +105,49 @@ export class Engine {
       this.prevPos.copy(this.currPos);
       this.prevQuat.copy(this.currQuat);
 
-      const respawned = this.physics.step(inputState);
-      if (respawned) {
+      const stepResult = this.physics.step(inputState);
+      const postState = this.physics.getBikeState();
+
+      const trickEvents = this.tricks.update(
+        {
+          frontGrounded: postState.front.grounded,
+          rearGrounded: postState.rear.grounded,
+          pitchDeg: postState.pitchDeg,
+          rollDeg: postState.rollDeg,
+          groundSlopeDeg: postState.groundSlopeDeg,
+          localAngVelX: postState.localAngVel.x,
+          localAngVelZ: postState.localAngVel.z,
+          impactSpeed: stepResult.impactSpeed,
+          crashed: stepResult.crashed,
+          fellOutOfBounds: stepResult.fellOutOfBounds,
+        },
+        fixedDt,
+      );
+
+      if (trickEvents.hardLanding && !stepResult.respawned) {
+        this.audio.playHardLanding(trickEvents.impactSpeed);
+        const sparkPos = postState.rear.grounded
+          ? postState.rear.hitPoint
+          : postState.front.hitPoint;
+        this.sceneManager.particles.spawnSparks(
+          sparkPos.x,
+          sparkPos.y,
+          sparkPos.z,
+          16,
+        );
+      }
+
+      if (trickEvents.banked) {
+        this.sceneManager.particles.spawnSparks(
+          postState.position.x,
+          postState.position.y + 0.2,
+          postState.position.z,
+          20,
+        );
+      }
+
+      if (stepResult.respawned) {
+        this.sceneManager.particles.clear();
         this.snapToCurrentState();
         break;
       }
@@ -99,12 +156,43 @@ export class Engine {
       this.accumulator -= fixedDt;
     }
 
+    const state = this.physics.getBikeState();
+    const checkpoint = this.physics.getCheckpointState();
+    const trickSnapshot = this.tricks.getSnapshot();
+
+    // Subtle dirt/dust behind grounded tires under throttle or brake.
+    this.dustCooldown -= frameDt;
+    const activeDrive = inputState.throttle > 0 || inputState.brake > 0 || inputState.rearBrake;
+    if (this.dustCooldown <= 0 && activeDrive && state.speedMs > 2.0) {
+      if (state.rear.grounded) {
+        this.sceneManager.particles.spawnDust(
+          state.rear.hitPoint.x,
+          state.rear.hitPoint.y,
+          state.rear.hitPoint.z,
+          2,
+        );
+      }
+      if (state.front.grounded && inputState.brake > 0) {
+        this.sceneManager.particles.spawnDust(
+          state.front.hitPoint.x,
+          state.front.hitPoint.y,
+          state.front.hitPoint.z,
+          1,
+        );
+      }
+      this.dustCooldown = 0.045;
+    }
+
+    this.audio.update(
+      state.speedMs,
+      inputState.throttle,
+      state.front.grounded || state.rear.grounded,
+    );
+
     const alpha = Math.min(Math.max(this.accumulator / fixedDt, 0), 1);
     this.interpPos.lerpVectors(this.prevPos, this.currPos, alpha);
     this.interpQuat.copy(this.prevQuat).slerp(this.currQuat, alpha);
 
-    const state = this.physics.getBikeState();
-    const checkpoint = this.physics.getCheckpointState();
     this.sceneManager.render(
       this.interpPos,
       this.interpQuat,
@@ -112,7 +200,7 @@ export class Engine {
       checkpoint,
       frameDt,
     );
-    this.hud.update(state, checkpoint, this.fps);
+    this.hud.update(state, checkpoint, trickSnapshot, this.fps);
   };
 
   private snapToCurrentState(): void {
@@ -143,6 +231,7 @@ export class Engine {
       this.rafId = null;
     }
     this.input.dispose();
+    this.audio.dispose();
     this.hud.dispose();
     this.sceneManager.dispose();
     this.physics.dispose();

@@ -29,6 +29,12 @@ export interface BikeState {
   airtime: number;
   steerAngle: number;
   wheelSpinAngle: number;
+  localAngVel: Vec3;
+  groundNormal: Vec3;
+  groundSlopeDeg: number;
+  impactSpeed: number;
+  chassisGroundContact: boolean;
+  crashed: boolean;
   front: WheelTelemetry;
   rear: WheelTelemetry;
 }
@@ -92,8 +98,8 @@ export const BIKE_CONFIG = {
   maxStabilizerTorque: 1800, // N·m
 
   // Air controls (when both wheels airborne)
-  airPitchTorque: 85, // N·m
-  airRollTorque: 42, // N·m
+  airPitchTorque: 135, // N·m
+  airRollTorque: 68, // N·m
   airAngularDampingTorque: 16, // N·m·s/rad
 } as const;
 
@@ -154,6 +160,9 @@ function rotateVecByQuat(v: Vec3, q: Quat): Vec3 {
   };
 }
 
+function rotateVecByInvQuat(v: Vec3, q: Quat): Vec3 {
+  return rotateVecByQuat(v, { x: -q.x, y: -q.y, z: -q.z, w: q.w });
+}
 /** Rotates vector v around unit axis k by angle (radians) via Rodrigues formula. */
 function rotateAroundAxis(v: Vec3, k: Vec3, angle: number): Vec3 {
   const c = Math.cos(angle);
@@ -193,6 +202,9 @@ export class BikeController {
   private airtime = 0;
   private wasAirborne = false;
   private throttleAirPitchArmed = false;
+  private prevFrontGrounded = false;
+  private prevRearGrounded = false;
+  private lastImpactSpeed = 0;
   private frontWheel: WheelTelemetry = createEmptyWheelTelemetry();
   private rearWheel: WheelTelemetry = createEmptyWheelTelemetry();
   private state: BikeState;
@@ -237,6 +249,9 @@ export class BikeController {
     this.airtime = 0;
     this.wasAirborne = false;
     this.throttleAirPitchArmed = false;
+    this.prevFrontGrounded = false;
+    this.prevRearGrounded = false;
+    this.lastImpactSpeed = 0;
     this.frontWheel = createEmptyWheelTelemetry();
     this.rearWheel = createEmptyWheelTelemetry();
     this.state = this.buildState();
@@ -273,6 +288,10 @@ export class BikeController {
     this.steerAngle += (targetSteer - this.steerAngle) * steerBlend;
 
     // Cast suspension rays excluding the chassis rigid body.
+    this.prevFrontGrounded = this.frontWheel.grounded;
+    this.prevRearGrounded = this.rearWheel.grounded;
+    this.lastImpactSpeed = 0;
+
     this.frontWheel = this.processWheel(
       cfg.frontMountLocal,
       pos,
@@ -443,6 +462,15 @@ export class BikeController {
     const pointVel: Vec3 = this.body.velocityAtPoint(hitPoint);
     const compressionVelocity = dotVec(pointVel, rayDir);
 
+    // Record read-only landing impact speed on wheel touchdown transition.
+    const wasGrounded = isFront ? this.prevFrontGrounded : this.prevRearGrounded;
+    if (!wasGrounded) {
+      const closingIntoGround = Math.max(0, -dotVec(pointVel, hitNormal));
+      if (closingIntoGround > this.lastImpactSpeed) {
+        this.lastImpactSpeed = closingIntoGround;
+      }
+    }
+
     // F = k*x + c*compressionVelocity, clamped F >= 0
     const rawSpringForce =
       springStiffness * compression + springDamping * compressionVelocity;
@@ -553,18 +581,68 @@ export class BikeController {
     };
   }
 
+  private detectChassisGroundContact(): boolean {
+    let contacting = false;
+    this.world.contactPairsWith(this.collider, (other) => {
+      if (other !== this.collider && !contacting) {
+        const pair = this.world.contactPair(this.collider, other, (manifold, flipped) => {
+          void flipped;
+          if (manifold.numSolverContacts() > 0 || manifold.numContacts() > 0) {
+            contacting = true;
+          }
+        });
+        void pair;
+      }
+    });
+    return contacting;
+  }
+
   private buildState(): BikeState {
     const pos: Vec3 = this.body.translation();
     const rot: Quat = this.body.rotation();
     const linvel: Vec3 = this.body.linvel();
+    const angvel: Vec3 = this.body.angvel();
 
     const chassisRight = rotateVecByQuat({ x: 1, y: 0, z: 0 }, rot);
     const chassisUp = rotateVecByQuat({ x: 0, y: 1, z: 0 }, rot);
     const chassisForward = rotateVecByQuat({ x: 0, y: 0, z: -1 }, rot);
+    const localAngVel = rotateVecByInvQuat(angvel, rot);
+
+    // Average grounded wheel normals for read-only ground slope telemetry.
+    let groundNormal: Vec3 = { x: 0, y: 1, z: 0 };
+    if (this.frontWheel.grounded && this.rearWheel.grounded) {
+      groundNormal = normalizeVec(
+        addVec(this.frontWheel.hitNormal, this.rearWheel.hitNormal),
+        { x: 0, y: 1, z: 0 },
+      );
+    } else if (this.frontWheel.grounded) {
+      groundNormal = { ...this.frontWheel.hitNormal };
+    } else if (this.rearWheel.grounded) {
+      groundNormal = { ...this.rearWheel.hitNormal };
+    }
+
+    // Slope angle along bike's horizontal heading (positive = uphill).
+    const flatFwd = normalizeVec(
+      { x: chassisForward.x, y: 0, z: chassisForward.z },
+      { x: 0, y: 0, z: -1 },
+    );
+    const slopeTangent = subVec(
+      flatFwd,
+      scaleVec(groundNormal, dotVec(flatFwd, groundNormal)),
+    );
+    const slopeTangentUnit = normalizeVec(slopeTangent, flatFwd);
+    const groundSlopeDeg = Math.asin(clamp(slopeTangentUnit.y, -1, 1)) * RAD_TO_DEG;
 
     const speedMs = lengthVec(linvel);
     const pitchDeg = Math.asin(clamp(chassisForward.y, -1, 1)) * RAD_TO_DEG;
     const rollDeg = Math.atan2(chassisRight.y, chassisUp.y) * RAD_TO_DEG;
+
+    // Crash condition: chassis body contacting terrain while pitched/rolled steeply
+    // or upside down (up.y < 0.25 => > ~75° tilt).
+    const chassisGroundContact = this.detectChassisGroundContact();
+    const isSteeplyTilted =
+      chassisUp.y < 0.25 || Math.abs(rollDeg) > 70 || Math.abs(pitchDeg) > 75;
+    const crashed = chassisGroundContact && isSteeplyTilted;
 
     return {
       position: { x: pos.x, y: pos.y, z: pos.z },
@@ -576,6 +654,12 @@ export class BikeController {
       airtime: this.airtime,
       steerAngle: this.steerAngle,
       wheelSpinAngle: this.wheelSpinAngle,
+      localAngVel,
+      groundNormal,
+      groundSlopeDeg,
+      impactSpeed: this.lastImpactSpeed,
+      chassisGroundContact,
+      crashed,
       front: { ...this.frontWheel },
       rear: { ...this.rearWheel },
     };

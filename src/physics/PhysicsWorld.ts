@@ -14,6 +14,13 @@ export interface CheckpointState {
   label: string;
 }
 
+export interface StepResult {
+  respawned: boolean;
+  crashed: boolean;
+  fellOutOfBounds: boolean;
+  impactSpeed: number;
+}
+
 export class PhysicsWorld {
   readonly world: RAPIER.World;
   readonly terrain: TerrainData;
@@ -69,15 +76,16 @@ export class PhysicsWorld {
 
   /**
    * Advances physics by one fixed timestep.
-   * Returns true if the bike fell out of bounds and respawned at the last checkpoint.
+   * Returns read-only step outcome (respawned, crashed, fellOutOfBounds, impactSpeed).
    */
-  step(input: InputState): boolean {
+  step(input: InputState): StepResult {
     this.bike.step(input, this.fixedTimestep);
     this.world.step();
     this.bike.syncState();
 
     const state = this.bike.getState();
     const { checkpoints, fallRespawnY } = this.terrain.course;
+    const impactSpeed = state.impactSpeed;
 
     // Advance checkpoint progression monotonically when crossing trigger planes.
     while (this.checkpointIndex + 1 < checkpoints.length) {
@@ -93,13 +101,34 @@ export class PhysicsWorld {
       }
     }
 
+    // Crash: chassis contacted terrain while upside down or past safe tilt threshold.
+    if (state.crashed) {
+      this.respawnAtCheckpoint();
+      return {
+        respawned: true,
+        crashed: true,
+        fellOutOfBounds: false,
+        impactSpeed,
+      };
+    }
+
     // Falling into a gap or off the deck respawns at the last reached checkpoint.
     if (state.position.y < fallRespawnY) {
       this.respawnAtCheckpoint();
-      return true;
+      return {
+        respawned: true,
+        crashed: false,
+        fellOutOfBounds: true,
+        impactSpeed,
+      };
     }
 
-    return false;
+    return {
+      respawned: false,
+      crashed: false,
+      fellOutOfBounds: false,
+      impactSpeed,
+    };
   }
 
   respawnAtCheckpoint(): void {

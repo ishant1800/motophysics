@@ -3,6 +3,7 @@ import type { TerrainData } from '../physics/TerrainBuilder.ts';
 import type { BikeState } from '../physics/BikeController.ts';
 import type { CheckpointState } from '../physics/PhysicsWorld.ts';
 import { BikeMesh } from './BikeMesh.ts';
+import { ParticlePool } from './ParticlePool.ts';
 
 function createGroundTexture(repeatX: number, repeatZ: number): THREE.CanvasTexture {
   const size = 256;
@@ -51,6 +52,7 @@ export class SceneManager {
   readonly camera: THREE.PerspectiveCamera;
   readonly renderer: THREE.WebGLRenderer;
   readonly bikeMesh = new BikeMesh();
+  readonly particles = new ParticlePool();
 
   private readonly sunLight: THREE.DirectionalLight;
   private readonly checkpointArches: CheckpointArchVisual[] = [];
@@ -103,6 +105,7 @@ export class SceneManager {
 
     this.buildTerrain(terrain);
     this.scene.add(this.bikeMesh.group);
+    this.scene.add(this.particles.mesh);
 
     window.addEventListener('resize', this.onResize);
   }
@@ -273,6 +276,7 @@ export class SceneManager {
     frameDt: number,
   ): void {
     this.bikeMesh.update(interpPos, interpQuat, bikeState);
+    this.particles.update(frameDt);
     this.updateCheckpointVisuals(checkpointState.index);
 
     // Keep directional shadow frustum centered near the bike.
@@ -334,6 +338,7 @@ export class SceneManager {
 
   dispose(): void {
     window.removeEventListener('resize', this.onResize);
+    this.particles.dispose();
     this.renderer.dispose();
   }
 }
