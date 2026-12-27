@@ -4,9 +4,10 @@ const POOL_SIZE = 240;
 const KIND_DUST = 0;
 const KIND_SPARK = 1;
 
-const DUST_COLOR = new THREE.Color(0xc29e74);
-const SPARK_COLOR_A = new THREE.Color(0xffbe3b);
-const SPARK_COLOR_B = new THREE.Color(0xff6b2b);
+const DUST_COLOR = new THREE.Color(0xb8966e);
+// HDR values (> 1.0) so UnrealBloomPass selectively blooms sparks without washing out dust.
+const SPARK_COLOR_A = new THREE.Color().setRGB(2.6, 1.55, 0.35);
+const SPARK_COLOR_B = new THREE.Color().setRGB(2.9, 0.72, 0.16);
 
 /**
  * Zero-runtime-allocation particle pool rendered in a single InstancedMesh draw call.
@@ -44,6 +45,7 @@ export class ParticlePool {
       transparent: true,
       opacity: 0.85,
       depthWrite: false,
+      toneMapped: false,
     });
 
     this.mesh = new THREE.InstancedMesh(geometry, material, POOL_SIZE);

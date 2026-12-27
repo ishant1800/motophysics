@@ -1,6 +1,7 @@
 import type { BikeState } from '../physics/BikeController.ts';
 import type { CheckpointState } from '../physics/PhysicsWorld.ts';
 import type { TrickSnapshot } from '../core/TrickTracker.ts';
+import type { RenderQuality } from '../render/SceneManager.ts';
 
 export class TelemetryHUD {
   private readonly root: HTMLDivElement;
@@ -17,12 +18,15 @@ export class TelemetryHUD {
   private readonly frontVal: HTMLElement;
   private readonly rearVal: HTMLElement;
   private readonly audioBtn: HTMLButtonElement;
+  private readonly qualityBtn: HTMLButtonElement;
   private readonly toastEl: HTMLElement;
 
   constructor(
     container: HTMLElement,
     onToggleAudio: () => boolean,
     initialAudioEnabled: boolean,
+    onToggleQuality: () => RenderQuality,
+    initialQuality: RenderQuality,
   ) {
     this.root = document.createElement('div');
     this.root.className = 'hud';
@@ -31,9 +35,14 @@ export class TelemetryHUD {
         <div class="hud-panel">
           <div class="hud-header-row">
             <div class="hud-title">MOTOPHYSICS</div>
-            <button type="button" class="hud-audio-btn" data-field="audioBtn" tabindex="-1">
-              Audio: ${initialAudioEnabled ? 'ON' : 'OFF'}
-            </button>
+            <div class="hud-header-actions">
+              <button type="button" class="hud-toggle-btn" data-field="qualityBtn" tabindex="-1">
+                Quality: ${initialQuality === 'high' ? 'High' : 'Low'}
+              </button>
+              <button type="button" class="hud-toggle-btn hud-audio-btn" data-field="audioBtn" tabindex="-1">
+                Audio: ${initialAudioEnabled ? 'ON' : 'OFF'}
+              </button>
+            </div>
           </div>
           <div class="hud-row">
             <span class="hud-label">Score</span>
@@ -115,25 +124,38 @@ export class TelemetryHUD {
     this.frontVal = this.query('frontVal');
     this.rearVal = this.query('rearVal');
     this.audioBtn = this.query('audioBtn') as HTMLButtonElement;
+    this.qualityBtn = this.query('qualityBtn') as HTMLButtonElement;
     this.toastEl = this.query('toast');
 
-    // Prevent the audio button from stealing or keeping keyboard focus so Space stays rear brake.
-    this.audioBtn.addEventListener('mousedown', (event) => {
-      event.preventDefault();
-    });
-    this.audioBtn.addEventListener('keydown', (event) => {
-      if (event.code === 'Space' || event.code === 'Enter') {
+    const bindNonFocusButton = (btn: HTMLButtonElement, onClick: () => void): void => {
+      btn.addEventListener('mousedown', (event) => {
         event.preventDefault();
-      }
-      this.audioBtn.blur();
-    });
-    this.audioBtn.addEventListener('click', () => {
+      });
+      btn.addEventListener('keydown', (event) => {
+        if (event.code === 'Space' || event.code === 'Enter') {
+          event.preventDefault();
+        }
+        btn.blur();
+      });
+      btn.addEventListener('click', () => {
+        onClick();
+        btn.blur();
+      });
+    };
+
+    bindNonFocusButton(this.audioBtn, () => {
       const enabled = onToggleAudio();
       this.audioBtn.textContent = `Audio: ${enabled ? 'ON' : 'OFF'}`;
       this.audioBtn.dataset.enabled = String(enabled);
-      this.audioBtn.blur();
     });
     this.audioBtn.dataset.enabled = String(initialAudioEnabled);
+
+    bindNonFocusButton(this.qualityBtn, () => {
+      const q = onToggleQuality();
+      this.qualityBtn.textContent = `Quality: ${q === 'high' ? 'High' : 'Low'}`;
+      this.qualityBtn.dataset.enabled = String(q === 'high');
+    });
+    this.qualityBtn.dataset.enabled = String(initialQuality === 'high');
   }
 
   private query(field: string): HTMLElement {

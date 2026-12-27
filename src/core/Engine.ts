@@ -58,6 +58,8 @@ export class Engine {
       container,
       () => audio.toggle(),
       audio.isEnabled(),
+      () => sceneManager.toggleQuality(),
+      sceneManager.getQuality(),
     );
     return new Engine(physics, input, sceneManager, hud, audio);
   }
