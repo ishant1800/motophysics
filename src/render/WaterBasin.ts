@@ -7,8 +7,53 @@ const BASIN_CENTER_X = 0;
 const BASIN_CENTER_Z = -175; // covers both gap jumps (-104..-119 and -222..-244) plus surrounds
 const WATER_SURFACE_Y = -3.4; // strictly below deck bottoms (-2.0) and above fallRespawnY (-6.0)
 const SUBMERGED_BED_Y = -4.9;
+const RIPPLE_SIZE = 256;
 
-/** Custom GLSL Reflector shader with dual-wave ripple distortion, Fresnel transparency, and fog. */
+const RIPPLE_VERT = /* glsl */ `
+  varying vec2 vUv;
+  void main() {
+    vUv = uv;
+    gl_Position = vec4(position.xy, 0.0, 1.0);
+  }
+`;
+
+/** 2D Verlet heightfield wave step stored in RG channels (R = current h, G = previous h). */
+const RIPPLE_FRAG = /* glsl */ `
+  uniform sampler2D tPrev;
+  uniform vec2 uTexelSize;
+  uniform float uDamping;
+  uniform vec2 uDropUv;
+  uniform float uDropRadius;
+  uniform float uDropStrength;
+  varying vec2 vUv;
+
+  void main() {
+    vec2 state = texture2D(tPrev, vUv).rg;
+    float hCurr = state.r;
+    float hPrev = state.g;
+
+    float hL = texture2D(tPrev, vUv - vec2(uTexelSize.x, 0.0)).r;
+    float hR = texture2D(tPrev, vUv + vec2(uTexelSize.x, 0.0)).r;
+    float hD = texture2D(tPrev, vUv - vec2(0.0, uTexelSize.y)).r;
+    float hU = texture2D(tPrev, vUv + vec2(0.0, uTexelSize.y)).r;
+
+    float nextH = ((hL + hR + hD + hU) * 0.5 - hPrev) * uDamping;
+
+    if (uDropStrength != 0.0) {
+      float d = distance(vUv, uDropUv);
+      if (d < uDropRadius) {
+        float drop = cos(d / uDropRadius * 1.5707963);
+        nextH += drop * drop * uDropStrength;
+      }
+    }
+
+    // Clamp cleanly to keep half-float simulation unconditionally stable
+    nextH = clamp(nextH, -1.5, 1.5);
+    gl_FragColor = vec4(nextH, hCurr, 0.0, 1.0);
+  }
+`;
+
+/** Custom GLSL Reflector shader with ping-pong ripple normals, Fresnel transparency, and fog. */
 function createWaterReflectorShader(
   sunDir: THREE.Vector3,
   fogColor: THREE.Color,
@@ -20,6 +65,9 @@ function createWaterReflectorShader(
       color: { value: null },
       tDiffuse: { value: null },
       textureMatrix: { value: null },
+      tRipple: { value: null },
+      uRippleTexel: { value: new THREE.Vector2(1 / RIPPLE_SIZE, 1 / RIPPLE_SIZE) },
+      uBasinBounds: { value: new THREE.Vector4(BASIN_CENTER_X, BASIN_CENTER_Z, BASIN_WIDTH, BASIN_LENGTH) },
       uTime: { value: 0 },
       uSunDir: { value: sunDir.clone().normalize() },
       uFogColor: { value: fogColor.clone() },
@@ -44,6 +92,9 @@ function createWaterReflectorShader(
     fragmentShader: /* glsl */ `
       uniform vec3 color;
       uniform sampler2D tDiffuse;
+      uniform sampler2D tRipple;
+      uniform vec2 uRippleTexel;
+      uniform vec4 uBasinBounds;
       uniform float uTime;
       uniform vec3 uSunDir;
       uniform vec3 uFogColor;
@@ -62,19 +113,29 @@ function createWaterReflectorShader(
       }
 
       void main() {
-        vec2 slope = waveSlope(vWorldPos.xz, uTime);
+        vec2 basinUv = vec2(
+          (vWorldPos.x - (uBasinBounds.x - uBasinBounds.z * 0.5)) / uBasinBounds.z,
+          (vWorldPos.z - (uBasinBounds.y - uBasinBounds.w * 0.5)) / uBasinBounds.w
+        );
+        // Dynamic wave slope from ping-pong GPU heightfield simulation
+        float rL = texture2D(tRipple, basinUv - vec2(uRippleTexel.x, 0.0)).r;
+        float rR = texture2D(tRipple, basinUv + vec2(uRippleTexel.x, 0.0)).r;
+        float rD = texture2D(tRipple, basinUv - vec2(0.0, uRippleTexel.y)).r;
+        float rU = texture2D(tRipple, basinUv + vec2(0.0, uRippleTexel.y)).r;
+        vec2 rippleSlope = vec2(rR - rL, rU - rD) * 4.2;
+
+        vec2 slope = waveSlope(vWorldPos.xz, uTime) + rippleSlope;
         vec4 projUv = vReflUv;
         projUv.xy += slope * (0.045 * projUv.w);
 
         vec3 refl = texture2DProj(tDiffuse, projUv).rgb * color;
 
         vec3 viewDir = normalize(cameraPosition - vWorldPos);
-        vec3 normal = normalize(vec3(-slope.x * 0.08, 1.0, -slope.y * 0.08));
+        vec3 normal = normalize(vec3(-slope.x * 0.09, 1.0, -slope.y * 0.09));
         float fresnel = pow(clamp(1.0 - max(dot(normal, viewDir), 0.0), 0.0, 1.0), 3.0);
 
-        // Subtle solar specular glints on ripples
         vec3 halfVec = normalize(normalize(uSunDir) + viewDir);
-        float spec = pow(max(dot(normal, halfVec), 0.0), 96.0) * 0.85;
+        float spec = pow(max(dot(normal, halfVec), 0.0), 96.0) * 0.9;
 
         vec3 waterCol = mix(uWaterTint * 0.45, refl, 0.42 + 0.54 * fresnel) + vec3(1.0, 0.95, 0.84) * spec;
 
@@ -82,7 +143,6 @@ function createWaterReflectorShader(
         float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vFogDepth * vFogDepth);
         waterCol = mix(waterCol, uFogColor, clamp(fogFactor, 0.0, 1.0));
 
-        // Translucent at steep angles so animated caustics shine cleanly through
         float alpha = mix(0.32, 0.82, fresnel);
         gl_FragColor = vec4(waterCol, alpha);
         #include <tonemapping_fragment>
@@ -100,6 +160,9 @@ function createCausticsBedMaterial(
   return new THREE.ShaderMaterial({
     uniforms: {
       uTime: { value: 0 },
+      tRipple: { value: null },
+      uUseRipples: { value: 1.0 },
+      uBasinBounds: { value: new THREE.Vector4(BASIN_CENTER_X, BASIN_CENTER_Z, BASIN_WIDTH, BASIN_LENGTH) },
       uFogColor: { value: fogColor.clone() },
       uFogDensity: { value: fogDensity },
       uDeepSand: { value: new THREE.Color(0x1b667a) },
@@ -119,6 +182,9 @@ function createCausticsBedMaterial(
     `,
     fragmentShader: /* glsl */ `
       uniform float uTime;
+      uniform sampler2D tRipple;
+      uniform float uUseRipples;
+      uniform vec4 uBasinBounds;
       uniform vec3 uFogColor;
       uniform float uFogDensity;
       uniform vec3 uDeepSand;
@@ -133,7 +199,6 @@ function createCausticsBedMaterial(
         return fract(sin(p) * 43758.5453);
       }
 
-      // Procedural cellular Voronoi distance producing crisp bright caustic ridges
       float voronoiCaustic(vec2 x, float t) {
         vec2 n = floor(x);
         vec2 f = fract(x);
@@ -160,23 +225,29 @@ function createCausticsBedMaterial(
 
       void main() {
         vec2 p = vWorldPos.xz;
+        float rippleH = 0.0;
+        if (uUseRipples > 0.5) {
+          vec2 basinUv = vec2(
+            (p.x - (uBasinBounds.x - uBasinBounds.z * 0.5)) / uBasinBounds.z,
+            (p.y - (uBasinBounds.y - uBasinBounds.w * 0.5)) / uBasinBounds.w
+          );
+          rippleH = texture2D(tRipple, basinUv).r;
+        }
 
-        // Subtle dual-wave ripple distortion on the projected bed
         vec2 distort = vec2(
           sin(p.y * 0.25 + uTime * 0.9),
           cos(p.x * 0.22 - uTime * 0.75)
-        ) * 0.35;
+        ) * 0.35 + vec2(rippleH * 2.1);
 
         float c1 = voronoiCaustic((p + distort) * 0.26, uTime * 0.85);
         float c2 = voronoiCaustic((p - distort) * 0.38 + vec2(3.7, 1.9), -uTime * 0.65);
         float dualWave = (sin(p.x * 0.65 + uTime * 1.3) * sin(p.y * 0.55 - uTime * 1.1)) * 0.5 + 0.5;
-        float caustics = clamp((c1 * 0.65 + c2 * 0.55) * (0.72 + 0.28 * dualWave), 0.0, 1.0);
+        float caustics = clamp((c1 * 0.65 + c2 * 0.55) * (0.72 + 0.28 * dualWave) + abs(rippleH) * 0.85, 0.0, 1.0);
 
         float bedPatch = sin(p.x * 0.09) * cos(p.y * 0.07) * 0.5 + 0.5;
         vec3 base = mix(uDeepSand, uBrightSand, bedPatch * 0.65 + dualWave * 0.2);
         vec3 col = base + uCausticColor * caustics * 0.68;
 
-        // Match scene FogExp2
         float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vFogDepth * vFogDepth);
         col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
 
@@ -198,6 +269,16 @@ export class WaterBasin {
   private readonly lowWaterMesh: THREE.Mesh;
   private readonly lowWaterMat: THREE.MeshStandardMaterial;
 
+  // Ping-pong GPU heightfield ripple simulation (High mode only)
+  private rippleTargets: [THREE.WebGLRenderTarget, THREE.WebGLRenderTarget];
+  private rippleReadIdx = 0;
+  private readonly rippleScene = new THREE.Scene();
+  private readonly rippleCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  private readonly rippleQuad: THREE.Mesh;
+  private readonly rippleMat: THREE.ShaderMaterial;
+  private ambientRippleTimer = 0;
+  private prevBikeY = 1.5;
+
   constructor(
     width: number,
     height: number,
@@ -205,15 +286,49 @@ export class WaterBasin {
     fogColor: THREE.Color,
     fogDensity: number,
   ) {
-    // 1. Submerged riverbed with animated Voronoi/dual-wave caustics (always visible)
+    // 1. Ping-pong 256×256 half-float heightfield targets
+    const rtOpts: THREE.RenderTargetOptions = {
+      type: THREE.HalfFloatType,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      wrapS: THREE.ClampToEdgeWrapping,
+      wrapT: THREE.ClampToEdgeWrapping,
+      depthBuffer: false,
+      stencilBuffer: false,
+    };
+    this.rippleTargets = [
+      new THREE.WebGLRenderTarget(RIPPLE_SIZE, RIPPLE_SIZE, rtOpts),
+      new THREE.WebGLRenderTarget(RIPPLE_SIZE, RIPPLE_SIZE, rtOpts),
+    ];
+
+    this.rippleMat = new THREE.ShaderMaterial({
+      uniforms: {
+        tPrev: { value: this.rippleTargets[0].texture },
+        uTexelSize: { value: new THREE.Vector2(1 / RIPPLE_SIZE, 1 / RIPPLE_SIZE) },
+        uDamping: { value: 0.986 },
+        uDropUv: { value: new THREE.Vector2(0.5, 0.5) },
+        uDropRadius: { value: 0.032 },
+        uDropStrength: { value: 0 },
+      },
+      vertexShader: RIPPLE_VERT,
+      fragmentShader: RIPPLE_FRAG,
+      depthTest: false,
+      depthWrite: false,
+    });
+    const quadGeo = new THREE.PlaneGeometry(2, 2);
+    this.rippleQuad = new THREE.Mesh(quadGeo, this.rippleMat);
+    this.rippleScene.add(this.rippleQuad);
+
+    // 2. Submerged riverbed with animated Voronoi/dual-wave caustics
     const bedGeo = new THREE.PlaneGeometry(BASIN_WIDTH, BASIN_LENGTH);
     bedGeo.rotateX(-Math.PI / 2);
     this.bedMat = createCausticsBedMaterial(fogColor, fogDensity);
+    this.bedMat.uniforms.tRipple.value = this.rippleTargets[0].texture;
     this.bedMesh = new THREE.Mesh(bedGeo, this.bedMat);
     this.bedMesh.position.set(BASIN_CENTER_X, SUBMERGED_BED_Y, BASIN_CENTER_Z);
     this.group.add(this.bedMesh);
 
-    // 2. High-quality planar Reflector with Fresnel transparency & animated ripples
+    // 3. High-quality planar Reflector with ripple normals & Fresnel transparency
     const reflGeo = new THREE.PlaneGeometry(BASIN_WIDTH, BASIN_LENGTH);
     const reflWidth = Math.max(256, Math.floor(width * 0.5));
     const reflHeight = Math.max(256, Math.floor(height * 0.5));
@@ -229,11 +344,12 @@ export class WaterBasin {
     this.reflector.rotation.x = -Math.PI / 2;
     this.reflector.position.set(BASIN_CENTER_X, WATER_SURFACE_Y, BASIN_CENTER_Z);
     this.reflectorMat = this.reflector.material as THREE.ShaderMaterial;
+    this.reflectorMat.uniforms.tRipple.value = this.rippleTargets[0].texture;
     this.reflectorMat.transparent = true;
     this.reflectorMat.depthWrite = false;
     this.group.add(this.reflector);
 
-    // 3. Lightweight Low-quality water tint sheet (zero extra render-target pass)
+    // 4. Lightweight Low-quality water tint sheet (zero extra render-target pass)
     const lowGeo = new THREE.PlaneGeometry(BASIN_WIDTH, BASIN_LENGTH);
     lowGeo.rotateX(-Math.PI / 2);
     this.lowWaterMat = new THREE.MeshStandardMaterial({
@@ -251,16 +367,83 @@ export class WaterBasin {
   }
 
   setHighQuality(enabled: boolean): void {
-    // When visible = false, Three.js skips Reflector.onBeforeRender completely (0 extra cost).
     this.reflector.visible = enabled;
     this.lowWaterMesh.visible = !enabled;
+    this.bedMat.uniforms.uUseRipples.value = enabled ? 1.0 : 0.0;
   }
 
-  update(elapsedSeconds: number): void {
+  getReflectorVisible(): boolean {
+    return this.reflector.visible;
+  }
+
+  setReflectorVisible(visible: boolean): void {
+    this.reflector.visible = visible;
+  }
+
+  private worldToBasinUv(x: number, z: number): { u: number; v: number } | null {
+    const u = (x - (BASIN_CENTER_X - BASIN_WIDTH * 0.5)) / BASIN_WIDTH;
+    const v = (z - (BASIN_CENTER_Z - BASIN_LENGTH * 0.5)) / BASIN_LENGTH;
+    if (u < 0 || u > 1 || v < 0 || v > 1) return null;
+    return { u, v };
+  }
+
+  update(
+    elapsedSeconds: number,
+    frameDt: number,
+    renderer: THREE.WebGLRenderer,
+    bikePos: THREE.Vector3,
+    highQuality: boolean,
+  ): void {
     this.bedMat.uniforms.uTime.value = elapsedSeconds;
-    if (this.reflector.visible && this.reflectorMat.uniforms.uTime) {
-      this.reflectorMat.uniforms.uTime.value = elapsedSeconds;
+    if (!highQuality) {
+      this.prevBikeY = bikePos.y;
+      return;
     }
+
+    // Inject splash drop when bike passes near/below the water surface, plus subtle ambient ripples
+    let dropU = 0.5;
+    let dropV = 0.5;
+    let dropRadius = 0.025;
+    let dropStrength = 0;
+
+    const uv = this.worldToBasinUv(bikePos.x, bikePos.z);
+    if (uv && bikePos.y < WATER_SURFACE_Y + 2.8) {
+      dropU = uv.u;
+      dropV = uv.v;
+      const plunged = this.prevBikeY >= WATER_SURFACE_Y && bikePos.y < WATER_SURFACE_Y;
+      dropRadius = plunged ? 0.045 : 0.028;
+      dropStrength = plunged ? -0.95 : -0.22;
+    } else {
+      this.ambientRippleTimer += frameDt;
+      if (this.ambientRippleTimer >= 0.45) {
+        this.ambientRippleTimer = 0;
+        dropU = 0.15 + Math.random() * 0.7;
+        dropV = 0.1 + Math.random() * 0.8;
+        dropRadius = 0.026;
+        dropStrength = -0.18;
+      }
+    }
+    this.prevBikeY = bikePos.y;
+
+    const readRT = this.rippleTargets[this.rippleReadIdx];
+    const writeRT = this.rippleTargets[1 - this.rippleReadIdx];
+
+    this.rippleMat.uniforms.tPrev.value = readRT.texture;
+    this.rippleMat.uniforms.uDropUv.value.set(dropU, dropV);
+    this.rippleMat.uniforms.uDropRadius.value = dropRadius;
+    this.rippleMat.uniforms.uDropStrength.value = dropStrength;
+
+    const prevTarget = renderer.getRenderTarget();
+    renderer.setRenderTarget(writeRT);
+    renderer.render(this.rippleScene, this.rippleCamera);
+    renderer.setRenderTarget(prevTarget);
+
+    this.rippleReadIdx = 1 - this.rippleReadIdx;
+    const latestTex = this.rippleTargets[this.rippleReadIdx].texture;
+
+    this.bedMat.uniforms.tRipple.value = latestTex;
+    this.reflectorMat.uniforms.tRipple.value = latestTex;
+    this.reflectorMat.uniforms.uTime.value = elapsedSeconds;
   }
 
   resize(width: number, height: number): void {
@@ -275,5 +458,9 @@ export class WaterBasin {
     this.reflector.dispose();
     this.lowWaterMesh.geometry.dispose();
     this.lowWaterMat.dispose();
+    this.rippleTargets[0].dispose();
+    this.rippleTargets[1].dispose();
+    this.rippleQuad.geometry.dispose();
+    this.rippleMat.dispose();
   }
 }

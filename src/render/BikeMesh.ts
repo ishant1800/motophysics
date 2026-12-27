@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { BIKE_CONFIG, type BikeState } from '../physics/BikeController.ts';
 import type { ProceduralTextureLibrary } from './ProceduralTextures.ts';
+import { chainOnBeforeCompile } from './RoadsideProps.ts';
 
 export interface SurfaceShaderOptions {
   sssTintHex?: number;
@@ -11,8 +12,8 @@ export interface SurfaceShaderOptions {
 }
 
 /**
- * Adds optional wrap-lighting SSS and view-dependent Fresnel rim lighting to a
- * MeshStandardMaterial via onBeforeCompile (no MeshPhysicalMaterial transmission).
+ * Safely chains optional wrap-lighting SSS and view-dependent Fresnel rim lighting
+ * onto a MeshStandardMaterial / MeshPhysicalMaterial without clobbering CSM hooks.
  */
 export function applySurfaceShader(
   material: THREE.MeshStandardMaterial,
@@ -25,16 +26,18 @@ export function applySurfaceShader(
   const rimColor = new THREE.Color(options.rimTintHex ?? 0xdbeafe);
   const rimPower = options.rimPower ?? 2.8;
 
-  material.onBeforeCompile = (shader) => {
-    shader.uniforms.uSurfSunDir = { value: sunDir };
-    shader.uniforms.uSssColor = { value: sssColor };
-    shader.uniforms.uSssStrength = { value: sssStrength };
-    shader.uniforms.uRimColor = { value: rimColor };
-    shader.uniforms.uRimStrength = { value: rimStrength };
-    shader.uniforms.uRimPower = { value: rimPower };
+  chainOnBeforeCompile(
+    material,
+    (shader) => {
+      shader.uniforms.uSurfSunDir = { value: sunDir };
+      shader.uniforms.uSssColor = { value: sssColor };
+      shader.uniforms.uSssStrength = { value: sssStrength };
+      shader.uniforms.uRimColor = { value: rimColor };
+      shader.uniforms.uRimStrength = { value: rimStrength };
+      shader.uniforms.uRimPower = { value: rimPower };
 
-    shader.fragmentShader =
-      `uniform vec3 uSurfSunDir;
+      shader.fragmentShader =
+        `uniform vec3 uSurfSunDir;
 uniform vec3 uSssColor;
 uniform float uSssStrength;
 uniform vec3 uRimColor;
@@ -42,33 +45,35 @@ uniform float uRimStrength;
 uniform float uRimPower;
 ` + shader.fragmentShader;
 
-    shader.fragmentShader = shader.fragmentShader.replace(
-      '#include <lights_fragment_end>',
-      `#include <lights_fragment_end>
-      {
-        vec3 surfViewDir = normalize( vViewPosition );
-        vec3 surfLightView = normalize( ( viewMatrix * vec4( uSurfSunDir, 0.0 ) ).xyz );
-        if ( uSssStrength > 0.0 ) {
-          float wrap = clamp( ( dot( normal, surfLightView ) + 0.45 ) / 1.45, 0.0, 1.0 );
-          float backTrans = pow( clamp( dot( surfViewDir, -surfLightView ), 0.0, 1.0 ), 2.2 );
-          reflectedLight.directDiffuse += diffuseColor.rgb * uSssColor * ( wrap * 0.14 + backTrans * 0.32 ) * uSssStrength;
-        }
-        if ( uRimStrength > 0.0 ) {
-          float fresnel = pow( clamp( 1.0 - max( dot( normalize( normal ), surfViewDir ), 0.0 ), 0.0, 1.0 ), uRimPower );
-          float sunBias = 0.45 + 0.55 * clamp( dot( normal, surfLightView ) * 0.5 + 0.5, 0.0, 1.0 );
-          reflectedLight.directSpecular += uRimColor * fresnel * sunBias * uRimStrength;
-        }
-      }`,
-    );
-  };
-  material.customProgramCacheKey = () =>
-    `surf-${options.sssTintHex ?? 0}-${sssStrength}-${options.rimTintHex ?? 0}-${rimStrength}-${rimPower}`;
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <lights_fragment_end>',
+        `#include <lights_fragment_end>
+        {
+          vec3 surfViewDir = normalize( vViewPosition );
+          vec3 surfLightView = normalize( ( viewMatrix * vec4( uSurfSunDir, 0.0 ) ).xyz );
+          if ( uSssStrength > 0.0 ) {
+            float wrap = clamp( ( dot( normal, surfLightView ) + 0.45 ) / 1.45, 0.0, 1.0 );
+            float backTrans = pow( clamp( dot( surfViewDir, -surfLightView ), 0.0, 1.0 ), 2.2 );
+            reflectedLight.directDiffuse += diffuseColor.rgb * uSssColor * ( wrap * 0.14 + backTrans * 0.32 ) * uSssStrength;
+          }
+          if ( uRimStrength > 0.0 ) {
+            float fresnel = pow( clamp( 1.0 - max( dot( normalize( normal ), surfViewDir ), 0.0 ), 0.0, 1.0 ), uRimPower );
+            float sunBias = 0.45 + 0.55 * clamp( dot( normal, surfLightView ) * 0.5 + 0.5, 0.0, 1.0 );
+            reflectedLight.directSpecular += uRimColor * fresnel * sunBias * uRimStrength;
+          }
+        }`,
+      );
+    },
+    `surf-${options.sssTintHex ?? 0}-${sssStrength}-${options.rimTintHex ?? 0}-${rimStrength}-${rimPower}`,
+  );
 }
 
 function createTireWithSpokes(
   radius: number,
   width: number,
   textures: ProceduralTextureLibrary,
+  envMaterials: THREE.MeshStandardMaterial[],
+  setupShadowMaterial: (mat: THREE.MeshStandardMaterial) => void,
 ): THREE.Group {
   const wheelGroup = new THREE.Group();
 
@@ -83,6 +88,7 @@ function createTireWithSpokes(
     roughness: 1.0,
     metalness: 0.04,
   });
+  setupShadowMaterial(tireMat);
   const tire = new THREE.Mesh(tireGeo, tireMat);
   tire.castShadow = true;
   tire.receiveShadow = true;
@@ -97,8 +103,11 @@ function createTireWithSpokes(
     normalScale: new THREE.Vector2(0.35, 0.35),
     roughnessMap: textures.metal.roughnessMap,
     roughness: 1.0,
-    metalness: 0.88,
+    metalness: 0.92,
+    envMapIntensity: 1.25,
   });
+  setupShadowMaterial(rimMat);
+  envMaterials.push(rimMat);
   wheelGroup.add(new THREE.Mesh(rimGeo, rimMat));
 
   const spokeGeo = new THREE.BoxGeometry(width + 0.03, radius * 1.15, 0.045);
@@ -107,6 +116,7 @@ function createTireWithSpokes(
     roughness: 0.34,
     metalness: 0.3,
   });
+  setupShadowMaterial(spokeMat);
   const spokeA = new THREE.Mesh(spokeGeo, spokeMat);
   const spokeB = new THREE.Mesh(spokeGeo, spokeMat);
   spokeB.rotation.x = Math.PI / 2;
@@ -123,8 +133,13 @@ export class BikeMesh {
   private readonly frontWheelSpin: THREE.Group;
   private readonly rearWheelMount = new THREE.Group();
   private readonly rearWheelSpin: THREE.Group;
+  private readonly reflectiveMaterials: THREE.MeshStandardMaterial[] = [];
 
-  constructor(textures: ProceduralTextureLibrary, sunDir: THREE.Vector3) {
+  constructor(
+    textures: ProceduralTextureLibrary,
+    sunDir: THREE.Vector3,
+    setupShadowMaterial: (mat: THREE.MeshStandardMaterial) => void,
+  ) {
     const cfg = BIKE_CONFIG;
 
     const frameMat = new THREE.MeshStandardMaterial({
@@ -134,34 +149,50 @@ export class BikeMesh {
       roughnessMap: textures.metal.roughnessMap,
       roughness: 0.72,
       metalness: 0.55,
+      envMapIntensity: 0.75,
     });
+    setupShadowMaterial(frameMat);
     applySurfaceShader(frameMat, sunDir, {
       rimTintHex: 0xbadcff,
       rimStrength: 0.55,
       rimPower: 2.6,
     });
 
-    const plasticMat = new THREE.MeshStandardMaterial({
+    // Clearcoat metallic flake fairing paint (MeshPhysicalMaterial, NO transmission)
+    const plasticMat = new THREE.MeshPhysicalMaterial({
       color: 0xf97316,
-      roughness: 0.32,
-      metalness: 0.08,
+      roughness: 0.28,
+      metalness: 0.35,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.08,
+      clearcoatNormalMap: textures.flakeNormal,
+      clearcoatNormalScale: new THREE.Vector2(0.28, 0.28),
+      envMapIntensity: 1.35,
     });
+    setupShadowMaterial(plasticMat);
     applySurfaceShader(plasticMat, sunDir, {
       sssTintHex: 0xffa65c,
-      sssStrength: 0.75,
+      sssStrength: 0.65,
       rimTintHex: 0xffe8c2,
       rimStrength: 0.65,
       rimPower: 2.5,
     });
 
-    const accentMat = new THREE.MeshStandardMaterial({
+    // Clearcoat flake white plastics / helmet
+    const accentMat = new THREE.MeshPhysicalMaterial({
       color: 0xf8fafc,
-      roughness: 0.38,
-      metalness: 0.06,
+      roughness: 0.26,
+      metalness: 0.18,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.08,
+      clearcoatNormalMap: textures.flakeNormal,
+      clearcoatNormalScale: new THREE.Vector2(0.22, 0.22),
+      envMapIntensity: 1.3,
     });
+    setupShadowMaterial(accentMat);
     applySurfaceShader(accentMat, sunDir, {
       sssTintHex: 0xfff3dc,
-      sssStrength: 0.5,
+      sssStrength: 0.45,
       rimTintHex: 0xe0f2fe,
       rimStrength: 0.7,
       rimPower: 2.4,
@@ -174,8 +205,10 @@ export class BikeMesh {
       normalScale: new THREE.Vector2(0.4, 0.4),
       roughnessMap: textures.metal.roughnessMap,
       roughness: 1.0,
-      metalness: 0.9,
+      metalness: 0.94,
+      envMapIntensity: 1.45,
     });
+    setupShadowMaterial(metalMat);
     applySurfaceShader(metalMat, sunDir, {
       rimTintHex: 0xeef6ff,
       rimStrength: 0.5,
@@ -189,11 +222,14 @@ export class BikeMesh {
       roughness: 0.9,
       metalness: 0.0,
     });
+    setupShadowMaterial(seatMat);
+
     const jerseyMat = new THREE.MeshStandardMaterial({
       color: 0x0ea5e9,
       roughness: 0.62,
       metalness: 0.04,
     });
+    setupShadowMaterial(jerseyMat);
     applySurfaceShader(jerseyMat, sunDir, {
       sssTintHex: 0x7dd3fc,
       sssStrength: 0.65,
@@ -201,6 +237,16 @@ export class BikeMesh {
       rimStrength: 0.85,
       rimPower: 2.3,
     });
+
+    const visorMat = new THREE.MeshStandardMaterial({
+      color: 0x0f172a,
+      roughness: 0.08,
+      metalness: 0.92,
+      envMapIntensity: 1.5,
+    });
+    setupShadowMaterial(visorMat);
+
+    this.reflectiveMaterials.push(frameMat, plasticMat, accentMat, metalMat, visorMat);
 
     // Main chassis block
     const engineBlock = new THREE.Mesh(
@@ -254,7 +300,7 @@ export class BikeMesh {
     rearFender.receiveShadow = true;
     this.group.add(rearFender);
 
-    // Selective-bloom taillight strip on the rear tail (prominent from chase camera)
+    // Selective-bloom taillight strip on the rear tail
     const tailLightMat = new THREE.MeshStandardMaterial({
       color: 0xff4040,
       emissive: new THREE.Color(0xff2424),
@@ -269,7 +315,7 @@ export class BikeMesh {
     tailLight.position.set(0, 0.19, 0.94);
     this.group.add(tailLight);
 
-    // Exhaust muffler (brushed reflective metal)
+    // Exhaust muffler (reflective brushed metal)
     const exhaustGeo = new THREE.CylinderGeometry(0.045, 0.055, 0.54, 12);
     exhaustGeo.rotateX(Math.PI / 2);
     const exhaust = new THREE.Mesh(exhaustGeo, metalMat);
@@ -326,11 +372,7 @@ export class BikeMesh {
 
     const visor = new THREE.Mesh(
       new THREE.BoxGeometry(0.2, 0.07, 0.08),
-      new THREE.MeshStandardMaterial({
-        color: 0x0f172a,
-        roughness: 0.12,
-        metalness: 0.85,
-      }),
+      visorMat,
     );
     visor.position.set(0, 0.78, -0.17);
     this.group.add(visor);
@@ -363,7 +405,13 @@ export class BikeMesh {
 
     // Front wheel mount
     this.frontWheelMount.position.set(0, -cfg.restLength, 0);
-    this.frontWheelSpin = createTireWithSpokes(cfg.wheelRadius, 0.12, textures);
+    this.frontWheelSpin = createTireWithSpokes(
+      cfg.wheelRadius,
+      0.12,
+      textures,
+      this.reflectiveMaterials,
+      setupShadowMaterial,
+    );
     this.frontWheelMount.add(this.frontWheelSpin);
     this.frontForkPivot.add(this.frontWheelMount);
 
@@ -380,9 +428,24 @@ export class BikeMesh {
       cfg.rearMountLocal.y - cfg.restLength,
       cfg.rearMountLocal.z,
     );
-    this.rearWheelSpin = createTireWithSpokes(cfg.wheelRadius, 0.15, textures);
+    this.rearWheelSpin = createTireWithSpokes(
+      cfg.wheelRadius,
+      0.15,
+      textures,
+      this.reflectiveMaterials,
+      setupShadowMaterial,
+    );
     this.rearWheelMount.add(this.rearWheelSpin);
     this.group.add(this.rearWheelMount);
+  }
+
+  setEnvironmentMap(envMap: THREE.Texture | null): void {
+    for (const mat of this.reflectiveMaterials) {
+      if (mat.envMap !== envMap) {
+        mat.envMap = envMap;
+        mat.needsUpdate = true;
+      }
+    }
   }
 
   update(

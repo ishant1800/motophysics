@@ -4,13 +4,18 @@ import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { CSM } from 'three/examples/jsm/csm/CSM.js';
 import type { TerrainData, TerrainMeshData } from '../physics/TerrainBuilder.ts';
 import type { BikeState } from '../physics/BikeController.ts';
 import type { CheckpointState } from '../physics/PhysicsWorld.ts';
 import { BikeMesh, applySurfaceShader } from './BikeMesh.ts';
 import { ParticlePool } from './ParticlePool.ts';
 import { ProceduralTextureLibrary, type PBRTextureSet } from './ProceduralTextures.ts';
+import { RoadsideProps } from './RoadsideProps.ts';
 import { WaterBasin } from './WaterBasin.ts';
+import { HeatHazePass } from './HeatHazePass.ts';
+import { GodRaysPass } from './GodRaysPass.ts';
+import { MotionBlurPass } from './MotionBlurPass.ts';
 
 export type RenderQuality = 'high' | 'low';
 
@@ -287,18 +292,25 @@ export class SceneManager {
   readonly renderer: THREE.WebGLRenderer;
   readonly textures = new ProceduralTextureLibrary();
   readonly bikeMesh: BikeMesh;
-  readonly particles = new ParticlePool();
+  readonly particles: ParticlePool;
 
   private readonly composer: EffectComposer;
+  private readonly heatHazePass: HeatHazePass;
+  private readonly godRaysPass: GodRaysPass;
   private readonly bloomPass: UnrealBloomPass;
+  private readonly motionBlurPass: MotionBlurPass;
   private readonly lightShaftsGroup: THREE.Group;
   private readonly lightShaftsMat: THREE.ShaderMaterial;
   private readonly skyDome: THREE.Mesh;
   private readonly waterBasin: WaterBasin;
+  private readonly roadsideProps: RoadsideProps;
+  private readonly csm: CSM;
+  private readonly cubeRenderTarget: THREE.WebGLCubeRenderTarget;
+  private readonly cubeCamera: THREE.CubeCamera;
+  private readonly lastCubePos = new THREE.Vector3(0, -999, 0);
+  private cubeFrameCounter = 0;
 
-  private readonly sunLight: THREE.DirectionalLight;
   private readonly sunDir = new THREE.Vector3(28, 42, 24).normalize();
-  private readonly sunOffset = new THREE.Vector3(28, 42, 24);
   private readonly contactShadowMesh: THREE.Mesh;
   private readonly contactShadowMat: THREE.MeshBasicMaterial;
   private readonly checkpointArches: CheckpointArchVisual[] = [];
@@ -312,6 +324,11 @@ export class SceneManager {
   private readonly bikeForward = new THREE.Vector3();
   private readonly upAxis = new THREE.Vector3(0, 1, 0);
   private readonly groundNormalVec = new THREE.Vector3(0, 1, 0);
+  private readonly exhaustLocal = new THREE.Vector3(0.18, 0.14, 1.05);
+  private readonly exhaustWorld = new THREE.Vector3();
+  private readonly exhaustUv = new THREE.Vector2(0.5, 0.5);
+  private readonly bikeProjPos = new THREE.Vector3();
+  private readonly bikeUv = new THREE.Vector2(0.5, 0.45);
 
   private quality: RenderQuality = 'high';
   private elapsed = 0;
@@ -343,6 +360,12 @@ export class SceneManager {
     this.composer.setSize(width, height);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
 
+    this.heatHazePass = new HeatHazePass();
+    this.composer.addPass(this.heatHazePass.pass);
+
+    this.godRaysPass = new GodRaysPass();
+    this.composer.addPass(this.godRaysPass.pass);
+
     this.bloomPass = new UnrealBloomPass(
       new THREE.Vector2(width, height),
       0.36, // selective crisp glow strength
@@ -350,6 +373,10 @@ export class SceneManager {
       1.25, // high threshold keeps sky and sunlit terrain unwashed
     );
     this.composer.addPass(this.bloomPass);
+
+    this.motionBlurPass = new MotionBlurPass();
+    this.composer.addPass(this.motionBlurPass.pass);
+
     this.composer.addPass(new OutputPass());
 
     // Daylight sky dome + sun light shafts
@@ -377,22 +404,37 @@ export class SceneManager {
     const hemi = new THREE.HemisphereLight(0xd4ecff, 0x4b5640, 0.92);
     this.scene.add(hemi);
 
-    this.sunLight = new THREE.DirectionalLight(0xfff1d6, 2.55);
-    this.sunLight.position.copy(this.sunOffset);
-    this.sunLight.castShadow = true;
-    this.sunLight.shadow.mapSize.set(2048, 2048);
-    this.sunLight.shadow.camera.near = 6;
-    this.sunLight.shadow.camera.far = 120;
-    const d = 28;
-    this.sunLight.shadow.camera.left = -d;
-    this.sunLight.shadow.camera.right = d;
-    this.sunLight.shadow.camera.top = d;
-    this.sunLight.shadow.camera.bottom = -d;
-    this.sunLight.shadow.bias = -0.00035;
-    this.sunLight.shadow.normalBias = 0.035;
-    this.sunLight.shadow.radius = 2.6;
-    this.scene.add(this.sunLight);
-    this.scene.add(this.sunLight.target);
+    // Cascaded Shadow Maps (3 cascades in High mode, single shadow cascade in Low mode)
+    this.csm = new CSM({
+      maxFar: 180,
+      cascades: 3,
+      mode: 'practical',
+      parent: this.scene,
+      shadowMapSize: 1024,
+      lightDirection: this.sunDir.clone().negate(),
+      lightIntensity: 2.55,
+      lightNear: 2,
+      lightFar: 240,
+      lightMargin: 40,
+      shadowBias: -0.0003,
+      camera: this.camera,
+    });
+    this.csm.fade = true;
+    for (const light of this.csm.lights) {
+      light.color.setHex(0xfff1d6);
+      light.shadow.normalBias = 0.035;
+      light.shadow.radius = 2.0;
+    }
+
+    // Lightweight CubeCamera for live bike clearcoat / chrome / exhaust reflections
+    this.cubeRenderTarget = new THREE.WebGLCubeRenderTarget(128, {
+      type: THREE.HalfFloatType,
+      generateMipmaps: true,
+      minFilter: THREE.LinearMipmapLinearFilter,
+      magFilter: THREE.LinearFilter,
+    });
+    this.cubeCamera = new THREE.CubeCamera(0.4, 560, this.cubeRenderTarget);
+    this.scene.add(this.cubeCamera);
 
     // Soft grounded contact-AO decal under the chassis
     const contactGeo = new THREE.PlaneGeometry(1.5, 2.5);
@@ -406,10 +448,26 @@ export class SceneManager {
     this.contactShadowMesh = new THREE.Mesh(contactGeo, this.contactShadowMat);
     this.scene.add(this.contactShadowMesh);
 
-    this.bikeMesh = new BikeMesh(this.textures, this.sunDir);
-    this.buildTerrain(terrain);
+    const setupShadowMaterial = (mat: THREE.MeshStandardMaterial): void => {
+      this.csm.setupMaterial(mat);
+    };
+
+    this.particles = new ParticlePool(this.sunDir);
+    this.bikeMesh = new BikeMesh(this.textures, this.sunDir, setupShadowMaterial);
+    this.buildTerrain(terrain, setupShadowMaterial);
+    this.roadsideProps = new RoadsideProps(
+      terrain,
+      this.textures,
+      this.sunDir,
+      setupShadowMaterial,
+    );
+    this.scene.add(this.roadsideProps.group);
     this.scene.add(this.bikeMesh.group);
     this.scene.add(this.particles.mesh);
+
+    // Seed initial live reflection environment for the bike's clearcoat paint & chrome
+    this.updateBikeReflection(new THREE.Vector3(0, 1.5, 0), true);
+    this.bikeMesh.setEnvironmentMap(this.cubeRenderTarget.texture);
 
     window.addEventListener('resize', this.onResize);
   }
@@ -423,6 +481,46 @@ export class SceneManager {
     const isHigh = quality === 'high';
     this.lightShaftsGroup.visible = isHigh;
     this.waterBasin.setHighQuality(isHigh);
+    this.heatHazePass.setEnabled(isHigh);
+    this.godRaysPass.setEnabled(isHigh);
+    this.motionBlurPass.setEnabled(isHigh);
+    this.bikeMesh.setEnvironmentMap(isHigh ? this.cubeRenderTarget.texture : null);
+    // Dial down Low-mode direct light slightly so High & Low daylight brightness match closely
+    this.csm.lights[0].intensity = isHigh ? 2.55 : 2.2;
+    for (let i = 1; i < this.csm.lights.length; i++) {
+      this.csm.lights[i].castShadow = isHigh;
+    }
+  }
+
+  private updateBikeReflection(pos: THREE.Vector3, force = false): void {
+    this.cubeFrameCounter += 1;
+    const distSq = pos.distanceToSquared(this.lastCubePos);
+    if (!force && this.cubeFrameCounter < 6 && distSq < 12.25) {
+      return;
+    }
+    this.cubeFrameCounter = 0;
+    this.lastCubePos.copy(pos);
+
+    const prevShadowAuto = this.renderer.shadowMap.autoUpdate;
+    const prevBikeVis = this.bikeMesh.group.visible;
+    const prevContactVis = this.contactShadowMesh.visible;
+    const prevParticlesVis = this.particles.mesh.visible;
+    const prevReflVis = this.waterBasin.getReflectorVisible();
+
+    this.renderer.shadowMap.autoUpdate = false;
+    this.bikeMesh.group.visible = false;
+    this.contactShadowMesh.visible = false;
+    this.particles.mesh.visible = false;
+    this.waterBasin.setReflectorVisible(false);
+
+    this.cubeCamera.position.set(pos.x, pos.y + 0.5, pos.z);
+    this.cubeCamera.update(this.renderer, this.scene);
+
+    this.waterBasin.setReflectorVisible(prevReflVis);
+    this.bikeMesh.group.visible = prevBikeVis;
+    this.contactShadowMesh.visible = prevContactVis;
+    this.particles.mesh.visible = prevParticlesVis;
+    this.renderer.shadowMap.autoUpdate = prevShadowAuto;
   }
 
   toggleQuality(): RenderQuality {
@@ -435,7 +533,10 @@ export class SceneManager {
     return set;
   }
 
-  private buildTerrain(terrain: TerrainData): void {
+  private buildTerrain(
+    terrain: TerrainData,
+    setupShadowMaterial: (mat: THREE.MeshStandardMaterial) => void,
+  ): void {
     const { boxes, meshes, course } = terrain;
 
     // Subtle selective emissive glow on gap hazard strips so chasm edges pop clearly
@@ -449,6 +550,7 @@ export class SceneManager {
       normalScale: new THREE.Vector2(0.35, 0.35),
       toneMapped: false,
     });
+    setupShadowMaterial(hazardMat);
 
     for (const box of boxes) {
       const fullW = box.halfExtents.x * 2;
@@ -481,6 +583,8 @@ export class SceneManager {
         roughness: 1.0,
         metalness: 0.04,
       });
+      setupShadowMaterial(topMat);
+      setupShadowMaterial(sideMat);
 
       const deckMesh = new THREE.Mesh(geo, [
         sideMat,
@@ -512,6 +616,7 @@ export class SceneManager {
           metalness: 0.0,
           vertexColors: true,
         });
+        setupShadowMaterial(laneMat);
         const lane = new THREE.Mesh(laneGeo, laneMat);
         lane.position.set(box.center.x, topY + 0.015, box.center.z);
         lane.receiveShadow = true;
@@ -550,6 +655,7 @@ export class SceneManager {
         metalness: isWhoops ? 0.0 : 0.06,
         vertexColors: true,
       });
+      setupShadowMaterial(mat);
       const mesh = new THREE.Mesh(geo, mat);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
@@ -571,6 +677,7 @@ export class SceneManager {
         roughness: 0.4,
         metalness: 0.28,
       });
+      setupShadowMaterial(archMat);
       applySurfaceShader(archMat, this.sunDir, {
         sssTintHex: 0xffe4b5,
         sssStrength: 0.35,
@@ -689,17 +796,13 @@ export class SceneManager {
   ): void {
     this.elapsed += frameDt;
     this.lightShaftsMat.uniforms.uTime.value = this.elapsed;
-    this.waterBasin.update(this.elapsed);
 
     this.bikeMesh.update(interpPos, interpQuat, bikeState);
     this.particles.update(frameDt);
     this.updateContactAO(bikeState);
     this.updateCheckpointVisuals(checkpointState.index);
 
-    // Keep sky dome centered on camera & tight shadow frustum centered on bike
-    this.sunLight.position.copy(interpPos).add(this.sunOffset);
-    this.sunLight.target.position.copy(interpPos);
-
+    // Keep sky dome centered on camera & update CSM cascades
     this.bikeForward.set(0, 0, -1).applyQuaternion(interpQuat);
     const horizLenSq =
       this.bikeForward.x * this.bikeForward.x +
@@ -735,8 +838,40 @@ export class SceneManager {
     this.camera.position.copy(this.cameraPos);
     this.camera.lookAt(this.cameraTarget);
     this.skyDome.position.copy(this.cameraPos);
+    this.csm.update();
 
-    if (this.quality === 'high') {
+    const isHigh = this.quality === 'high';
+    this.waterBasin.update(this.elapsed, frameDt, this.renderer, interpPos, isHigh);
+
+    if (isHigh) {
+      // Project bike exhaust tip into screen UV for localized heat haze distortion
+      this.exhaustWorld.copy(this.exhaustLocal).applyQuaternion(interpQuat).add(interpPos);
+      this.exhaustWorld.project(this.camera);
+      this.exhaustUv.set(this.exhaustWorld.x * 0.5 + 0.5, this.exhaustWorld.y * 0.5 + 0.5);
+      this.heatHazePass.update(
+        this.elapsed,
+        this.exhaustUv,
+        bikeState.speedMs,
+        this.camera.aspect,
+      );
+
+      this.godRaysPass.update(this.camera, this.sunDir);
+
+      // Anchor velocity motion blur on bike center so chassis stays crisp while world streaks
+      this.bikeProjPos.copy(interpPos).project(this.camera);
+      this.bikeUv.set(
+        Math.min(Math.max(this.bikeProjPos.x * 0.5 + 0.5, 0.1), 0.9),
+        Math.min(Math.max(this.bikeProjPos.y * 0.5 + 0.5, 0.1), 0.9),
+      );
+      this.motionBlurPass.update(
+        this.bikeUv,
+        bikeState.speedMs,
+        bikeState.localAngVel.x,
+        bikeState.localAngVel.z,
+        this.camera.aspect,
+      );
+
+      this.updateBikeReflection(interpPos, false);
       this.composer.render();
     } else {
       this.renderer.render(this.scene, this.camera);
@@ -758,13 +893,20 @@ export class SceneManager {
     this.composer.setSize(width, height);
     this.bloomPass.resolution.set(width, height);
     this.waterBasin.resize(width, height);
+    this.csm.updateFrustums();
   };
 
   dispose(): void {
     window.removeEventListener('resize', this.onResize);
     this.composer.dispose();
+    this.heatHazePass.dispose();
+    this.godRaysPass.dispose();
     this.bloomPass.dispose();
+    this.motionBlurPass.dispose();
     this.waterBasin.dispose();
+    this.roadsideProps.dispose();
+    this.csm.dispose();
+    this.cubeRenderTarget.dispose();
     for (const tex of this.clonedTextures) tex.dispose();
     this.textures.dispose();
     this.particles.dispose();

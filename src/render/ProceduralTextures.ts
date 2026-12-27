@@ -144,6 +144,10 @@ export class ProceduralTextureLibrary {
   readonly concreteSide: PBRTextureSet;
   readonly metal: PBRTextureSet;
   readonly tire: PBRTextureSet;
+  readonly rock: PBRTextureSet;
+  readonly bark: PBRTextureSet;
+  readonly leafCard: PBRTextureSet;
+  readonly flakeNormal: THREE.CanvasTexture;
   readonly contactAO: THREE.CanvasTexture;
 
   constructor() {
@@ -153,6 +157,10 @@ export class ProceduralTextureLibrary {
     this.concreteSide = this.createConcreteSidePBR(256);
     this.metal = this.createBrushedMetalPBR(256);
     this.tire = this.createTirePBR(128);
+    this.rock = this.createRockPBR(256);
+    this.bark = this.createBarkPBR(256);
+    this.leafCard = this.createLeafCardPBR(256);
+    this.flakeNormal = this.createMetallicFlakeNormalMap(256);
     this.contactAO = this.createContactAOTexture(128);
   }
 
@@ -409,6 +417,212 @@ export class ProceduralTextureLibrary {
     };
   }
 
+  private createRockPBR(size: number): PBRTextureSet {
+    const albedo = document.createElement('canvas');
+    albedo.width = size;
+    albedo.height = size;
+    const ctx = albedo.getContext('2d')!;
+    const img = ctx.createImageData(size, size);
+    const heights = new Float32Array(size * size);
+    const rough = new Float32Array(size * size);
+
+    for (let y = 0; y < size; y++) {
+      const v = y / size;
+      for (let x = 0; x < size; x++) {
+        const u = x / size;
+        const macro = fbmPeriodic(u, v, 4, 5, 401);
+        const ridge = 1.0 - Math.abs(fbmPeriodic(u, v, 6, 3, 419) * 2.0 - 1.0);
+        const micro = valueNoisePeriodic(u * 48, v * 48, 48, 433);
+        const h = macro * 0.55 + ridge * 0.3 + micro * 0.15;
+
+        const i = y * size + x;
+        heights[i] = h;
+        rough[i] = 0.72 + (1 - ridge) * 0.24;
+
+        const lichen = macro > 0.68 ? (macro - 0.68) * 1.4 : 0;
+        const shade = 92 + h * 78;
+        const idx = i * 4;
+        img.data[idx] = clampByte(shade + 4 - lichen * 18);
+        img.data[idx + 1] = clampByte(shade + 2 + lichen * 12);
+        img.data[idx + 2] = clampByte(shade - 4 - lichen * 20);
+        img.data[idx + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+
+    return {
+      map: makeCanvasTexture(albedo, true),
+      normalMap: makeCanvasTexture(heightToNormalCanvas(heights, size, 5.2), false),
+      roughnessMap: makeCanvasTexture(createRoughnessCanvas(rough, size), false),
+    };
+  }
+
+  private createBarkPBR(size: number): PBRTextureSet {
+    const albedo = document.createElement('canvas');
+    albedo.width = size;
+    albedo.height = size;
+    const ctx = albedo.getContext('2d')!;
+    const img = ctx.createImageData(size, size);
+    const heights = new Float32Array(size * size);
+    const rough = new Float32Array(size * size);
+
+    for (let y = 0; y < size; y++) {
+      const v = y / size;
+      for (let x = 0; x < size; x++) {
+        const u = x / size;
+        // Stretched vertical fibrous bark fissures
+        const groove = fbmPeriodic(u * 2.5, v * 0.5, 6, 4, 461);
+        const fine = valueNoisePeriodic(u * 36, v * 12, 36, 487);
+        const h = groove * 0.7 + fine * 0.3;
+
+        const i = y * size + x;
+        heights[i] = h;
+        rough[i] = 0.84 + (1 - h) * 0.14;
+
+        const idx = i * 4;
+        img.data[idx] = clampByte(62 + h * 54);
+        img.data[idx + 1] = clampByte(44 + h * 38);
+        img.data[idx + 2] = clampByte(30 + h * 26);
+        img.data[idx + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+
+    return {
+      map: makeCanvasTexture(albedo, true),
+      normalMap: makeCanvasTexture(heightToNormalCanvas(heights, size, 6.0), false),
+      roughnessMap: makeCanvasTexture(createRoughnessCanvas(rough, size), false),
+    };
+  }
+
+  private createLeafCardPBR(size: number): PBRTextureSet {
+    const albedo = document.createElement('canvas');
+    albedo.width = size;
+    albedo.height = size;
+    const ctx = albedo.getContext('2d')!;
+    ctx.clearRect(0, 0, size, size);
+
+    const normalCanvas = document.createElement('canvas');
+    normalCanvas.width = size;
+    normalCanvas.height = size;
+    const nctx = normalCanvas.getContext('2d')!;
+    nctx.fillStyle = 'rgb(128,128,255)';
+    nctx.fillRect(0, 0, size, size);
+
+    const roughCanvas = document.createElement('canvas');
+    roughCanvas.width = size;
+    roughCanvas.height = size;
+    const rctx = roughCanvas.getContext('2d')!;
+    rctx.fillStyle = 'rgb(175,175,175)';
+    rctx.fillRect(0, 0, size, size);
+
+    // Paint layered organic leaf cluster with crisp alpha mask for alphaTest leaf cards
+    const cx = size * 0.5;
+    const cy = size * 0.5;
+    const leafCount = 46;
+    for (let i = 0; i < leafCount; i++) {
+      const seedA = hashPeriodic(i, 7, 128, 521);
+      const seedB = hashPeriodic(i, 19, 128, 547);
+      const seedC = hashPeriodic(i, 31, 128, 571);
+      const angle = seedA * Math.PI * 2;
+      const dist = Math.pow(seedB, 0.72) * size * 0.34;
+      const lx = cx + Math.cos(angle) * dist;
+      const ly = cy + Math.sin(angle) * dist;
+      const rw = 16 + seedC * 18;
+      const rh = 8 + seedA * 9;
+
+      const shade = 0.65 + seedC * 0.45;
+      const r = clampByte(66 * shade + 12);
+      const g = clampByte(118 * shade + 24);
+      const b = clampByte(48 * shade + 6);
+
+      ctx.save();
+      ctx.translate(lx, ly);
+      ctx.rotate(angle + (seedB - 0.5) * 0.8);
+      ctx.fillStyle = `rgb(${r},${g},${b})`;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, rw, rh, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // Mid-vein highlight
+      ctx.strokeStyle = `rgba(${clampByte(r + 34)},${clampByte(g + 38)},${clampByte(b + 12)},0.65)`;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(-rw * 0.75, 0);
+      ctx.lineTo(rw * 0.75, 0);
+      ctx.stroke();
+      ctx.restore();
+
+      // Tilt leaf normals radially for lush sunlit volume
+      const nx = clampByte((Math.cos(angle) * 0.32 + 0.5) * 255);
+      const ny = clampByte((Math.sin(angle) * 0.32 + 0.5) * 255);
+      nctx.save();
+      nctx.translate(lx, ly);
+      nctx.rotate(angle);
+      nctx.fillStyle = `rgb(${nx},${ny},225)`;
+      nctx.beginPath();
+      nctx.ellipse(0, 0, rw, rh, 0, 0, Math.PI * 2);
+      nctx.fill();
+      nctx.restore();
+
+      const rb = clampByte(118 + (1 - seedC) * 70);
+      rctx.save();
+      rctx.translate(lx, ly);
+      rctx.rotate(angle);
+      rctx.fillStyle = `rgb(${rb},${rb},${rb})`;
+      rctx.beginPath();
+      rctx.ellipse(0, 0, rw, rh, 0, 0, Math.PI * 2);
+      rctx.fill();
+      rctx.restore();
+    }
+
+    const map = makeCanvasTexture(albedo, true);
+    map.wrapS = THREE.ClampToEdgeWrapping;
+    map.wrapT = THREE.ClampToEdgeWrapping;
+    const normalMap = makeCanvasTexture(normalCanvas, false);
+    normalMap.wrapS = THREE.ClampToEdgeWrapping;
+    normalMap.wrapT = THREE.ClampToEdgeWrapping;
+    const roughnessMap = makeCanvasTexture(roughCanvas, false);
+    roughnessMap.wrapS = THREE.ClampToEdgeWrapping;
+    roughnessMap.wrapT = THREE.ClampToEdgeWrapping;
+
+    return { map, normalMap, roughnessMap };
+  }
+
+  /** High-frequency seamless metallic micro-flake normal map for clearcoat paint sparkle. */
+  private createMetallicFlakeNormalMap(size: number): THREE.CanvasTexture {
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d')!;
+    const img = ctx.createImageData(size, size);
+    const d = img.data;
+
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const spark = hashPeriodic(x, y, size, 613);
+        let nx = 0;
+        let ny = 0;
+        let nz = 1.0;
+        // ~28% tilted metallic micro-flakes scatter sharp specular glints under sunlight
+        if (spark > 0.72) {
+          nx = (hashPeriodic(x, y, size, 641) - 0.5) * 0.75;
+          ny = (hashPeriodic(x, y, size, 677) - 0.5) * 0.75;
+          const inv = 1 / Math.hypot(nx, ny, nz);
+          nx *= inv;
+          ny *= inv;
+          nz *= inv;
+        }
+        const idx = (y * size + x) * 4;
+        d[idx] = clampByte((nx * 0.5 + 0.5) * 255);
+        d[idx + 1] = clampByte((ny * 0.5 + 0.5) * 255);
+        d[idx + 2] = clampByte((nz * 0.5 + 0.5) * 255);
+        d[idx + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    return makeCanvasTexture(canvas, false, 4, 4);
+  }
+
   private createContactAOTexture(size: number): THREE.CanvasTexture {
     const canvas = document.createElement('canvas');
     canvas.width = size;
@@ -437,12 +651,16 @@ export class ProceduralTextureLibrary {
       this.concreteSide,
       this.metal,
       this.tire,
+      this.rock,
+      this.bark,
+      this.leafCard,
     ];
     for (const set of sets) {
       set.map.dispose();
       set.normalMap.dispose();
       set.roughnessMap.dispose();
     }
+    this.flakeNormal.dispose();
     this.contactAO.dispose();
   }
 }
