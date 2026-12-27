@@ -1,10 +1,12 @@
 import type { BikeState } from '../physics/BikeController.ts';
+import type { CheckpointState } from '../physics/PhysicsWorld.ts';
 
 export class TelemetryHUD {
   private readonly root: HTMLDivElement;
   private readonly speedEl: HTMLElement;
   private readonly pitchEl: HTMLElement;
   private readonly airtimeEl: HTMLElement;
+  private readonly checkpointEl: HTMLElement;
   private readonly fpsEl: HTMLElement;
   private readonly frontFill: HTMLElement;
   private readonly rearFill: HTMLElement;
@@ -28,6 +30,10 @@ export class TelemetryHUD {
         <div class="hud-row">
           <span class="hud-label">Airtime</span>
           <span class="hud-value" data-field="airtime">0.00 s</span>
+        </div>
+        <div class="hud-row">
+          <span class="hud-label">Checkpoint</span>
+          <span class="hud-value" data-field="checkpoint">0/3 &middot; Start</span>
         </div>
         <div class="hud-bar-group">
           <div class="hud-bar-header">
@@ -58,7 +64,8 @@ export class TelemetryHUD {
         <span><kbd>A</kbd><kbd>D</kbd>/<kbd>&larr;</kbd><kbd>&rarr;</kbd> Steer</span>
         <span><kbd>Space</kbd> Rear Brake</span>
         <span>Air: <kbd>W</kbd>/<kbd>S</kbd> Pitch &middot; <kbd>A</kbd>/<kbd>D</kbd> Roll</span>
-        <span><kbd>R</kbd> Reset</span>
+        <span><kbd>R</kbd> Checkpoint</span>
+        <span><kbd>Shift</kbd>+<kbd>R</kbd> Restart</span>
       </div>
     `;
 
@@ -67,6 +74,7 @@ export class TelemetryHUD {
     this.speedEl = this.query('speed');
     this.pitchEl = this.query('pitch');
     this.airtimeEl = this.query('airtime');
+    this.checkpointEl = this.query('checkpoint');
     this.fpsEl = this.query('fps');
     this.frontFill = this.query('frontFill');
     this.rearFill = this.query('rearFill');
@@ -82,10 +90,11 @@ export class TelemetryHUD {
     return el;
   }
 
-  update(state: BikeState, fps: number): void {
+  update(state: BikeState, checkpoint: CheckpointState, fps: number): void {
     this.speedEl.textContent = `${state.speedKmh.toFixed(0)} km/h`;
     this.pitchEl.textContent = `${state.pitchDeg.toFixed(1)}°`;
     this.airtimeEl.textContent = `${state.airtime.toFixed(2)} s`;
+    this.checkpointEl.textContent = `${checkpoint.index}/${checkpoint.total} · ${checkpoint.label}`;
     this.fpsEl.textContent = `${Math.round(fps)}`;
 
     const frontPct = Math.round(state.front.compressionRatio * 100);

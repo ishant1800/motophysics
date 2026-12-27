@@ -191,6 +191,8 @@ export class BikeController {
   private steerAngle = 0;
   private wheelSpinAngle = 0;
   private airtime = 0;
+  private wasAirborne = false;
+  private throttleAirPitchArmed = false;
   private frontWheel: WheelTelemetry = createEmptyWheelTelemetry();
   private rearWheel: WheelTelemetry = createEmptyWheelTelemetry();
   private state: BikeState;
@@ -222,9 +224,8 @@ export class BikeController {
     this.state = this.buildState();
   }
 
-  reset(): void {
-    const pos = BIKE_CONFIG.spawnPosition;
-    this.body.setTranslation(pos, true);
+  reset(spawnPosition: Vec3 = BIKE_CONFIG.spawnPosition): void {
+    this.body.setTranslation(spawnPosition, true);
     this.body.setRotation(IDENTITY_QUAT, true);
     this.body.setLinvel(ZERO_VEC, true);
     this.body.setAngvel(ZERO_VEC, true);
@@ -234,6 +235,8 @@ export class BikeController {
     this.steerAngle = 0;
     this.wheelSpinAngle = 0;
     this.airtime = 0;
+    this.wasAirborne = false;
+    this.throttleAirPitchArmed = false;
     this.frontWheel = createEmptyWheelTelemetry();
     this.rearWheel = createEmptyWheelTelemetry();
     this.state = this.buildState();
@@ -309,6 +312,8 @@ export class BikeController {
 
     if (groundedCount > 0) {
       this.airtime = 0;
+      this.wasAirborne = false;
+      this.throttleAirPitchArmed = false;
 
       // Roll stabilizer: spring-damper torque along chassis local +Z (back) axis
       // Positive roll = leaning left (right.y > 0), matching +steer left turn.
@@ -345,8 +350,17 @@ export class BikeController {
     } else {
       this.airtime += dt;
 
-      // Air controls: W pitches nose down, S pitches nose up; A rolls left, D rolls right.
-      const pitchInput = input.brake - input.throttle;
+      // W/Up held from the ground does not pitch in air until released and pressed again.
+      if (!this.wasAirborne) {
+        this.throttleAirPitchArmed = input.throttle === 0;
+      } else if (input.throttle === 0) {
+        this.throttleAirPitchArmed = true;
+      }
+      this.wasAirborne = true;
+
+      // Air controls: W pitches nose down (only when armed in air), S pitches nose up; A/D roll.
+      const airThrottle = this.throttleAirPitchArmed ? input.throttle : 0;
+      const pitchInput = input.brake - airThrottle;
       const rollInput = input.steer;
 
       const airTorquePitch = pitchInput * cfg.airPitchTorque;

@@ -4,6 +4,7 @@ export interface InputState {
   steer: number;
   rearBrake: boolean;
   resetPressed: boolean;
+  restartPressed: boolean;
 }
 
 const PREVENT_DEFAULT_KEYS = new Set([
@@ -17,6 +18,7 @@ const PREVENT_DEFAULT_KEYS = new Set([
 export class InputManager {
   private readonly held = new Set<string>();
   private resetQueued = false;
+  private restartQueued = false;
 
   private readonly onKeyDown = (event: KeyboardEvent): void => {
     if (PREVENT_DEFAULT_KEYS.has(event.code)) {
@@ -24,7 +26,11 @@ export class InputManager {
     }
 
     if (event.code === 'KeyR' && !event.repeat) {
-      this.resetQueued = true;
+      if (event.shiftKey) {
+        this.restartQueued = true;
+      } else {
+        this.resetQueued = true;
+      }
     }
 
     this.held.add(event.code);
@@ -56,9 +62,11 @@ export class InputManager {
 
     const rearBrake = this.held.has('Space');
     const resetPressed = this.resetQueued;
+    const restartPressed = this.restartQueued;
     this.resetQueued = false;
+    this.restartQueued = false;
 
-    return { throttle, brake, steer, rearBrake, resetPressed };
+    return { throttle, brake, steer, rearBrake, resetPressed, restartPressed };
   }
 
   dispose(): void {

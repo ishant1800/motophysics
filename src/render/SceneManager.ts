@@ -1,10 +1,11 @@
 import * as THREE from 'three';
 import type { TerrainData } from '../physics/TerrainBuilder.ts';
 import type { BikeState } from '../physics/BikeController.ts';
+import type { CheckpointState } from '../physics/PhysicsWorld.ts';
 import { BikeMesh } from './BikeMesh.ts';
 
-function createGroundTexture(): THREE.CanvasTexture {
-  const size = 512;
+function createGroundTexture(repeatX: number, repeatZ: number): THREE.CanvasTexture {
+  const size = 256;
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
@@ -13,7 +14,7 @@ function createGroundTexture(): THREE.CanvasTexture {
     ctx.fillStyle = '#5a6d4b';
     ctx.fillRect(0, 0, size, size);
 
-    // Subtle dirt-track checker + grid lines for strong speed perception
+    // Subtle checker + grid lines for strong speed perception
     ctx.fillStyle = '#516343';
     ctx.fillRect(0, 0, size / 2, size / 2);
     ctx.fillRect(size / 2, size / 2, size / 2, size / 2);
@@ -35,9 +36,14 @@ function createGroundTexture(): THREE.CanvasTexture {
   const texture = new THREE.CanvasTexture(canvas);
   texture.wrapS = THREE.RepeatWrapping;
   texture.wrapT = THREE.RepeatWrapping;
-  texture.repeat.set(36, 52);
+  texture.repeat.set(repeatX, repeatZ);
   texture.colorSpace = THREE.SRGBColorSpace;
   return texture;
+}
+
+interface CheckpointArchVisual {
+  id: number;
+  material: THREE.MeshStandardMaterial;
 }
 
 export class SceneManager {
@@ -47,6 +53,7 @@ export class SceneManager {
   readonly bikeMesh = new BikeMesh();
 
   private readonly sunLight: THREE.DirectionalLight;
+  private readonly checkpointArches: CheckpointArchVisual[] = [];
   private readonly cameraPos = new THREE.Vector3(0, 4.5, 9);
   private readonly cameraTarget = new THREE.Vector3(0, 1.2, -2);
   private readonly desiredCameraPos = new THREE.Vector3();
@@ -54,14 +61,16 @@ export class SceneManager {
   private readonly flatForward = new THREE.Vector3(0, 0, -1);
   private readonly bikeForward = new THREE.Vector3();
 
+  private lastCheckpointIndex = -1;
+
   constructor(container: HTMLElement, terrain: TerrainData) {
     this.scene.background = new THREE.Color(0x8fbce0);
-    this.scene.fog = new THREE.Fog(0x8fbce0, 80, 260);
+    this.scene.fog = new THREE.Fog(0x8fbce0, 120, 380);
 
     const width = Math.max(container.clientWidth, 1);
     const height = Math.max(container.clientHeight, 1);
 
-    this.camera = new THREE.PerspectiveCamera(62, width / height, 0.1, 450);
+    this.camera = new THREE.PerspectiveCamera(62, width / height, 0.1, 650);
     this.camera.position.copy(this.cameraPos);
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -74,7 +83,7 @@ export class SceneManager {
     container.appendChild(this.renderer.domElement);
 
     // Lighting
-    const hemi = new THREE.HemisphereLight(0xdceeff, 0x4b5542, 0.85);
+    const hemi = new THREE.HemisphereLight(0xdceeff, 0x3b4436, 0.85);
     this.scene.add(hemi);
 
     this.sunLight = new THREE.DirectionalLight(0xfff5e0, 2.2);
@@ -82,8 +91,8 @@ export class SceneManager {
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.set(2048, 2048);
     this.sunLight.shadow.camera.near = 5;
-    this.sunLight.shadow.camera.far = 140;
-    const d = 38;
+    this.sunLight.shadow.camera.far = 180;
+    const d = 48;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
@@ -99,47 +108,88 @@ export class SceneManager {
   }
 
   private buildTerrain(terrain: TerrainData): void {
-    const { ground, ramps } = terrain;
+    const { boxes, meshes, course } = terrain;
 
-    // Ground mesh matching top face at exact y = 0
-    const groundGeo = new THREE.PlaneGeometry(
-      ground.halfExtents.x * 2,
-      ground.halfExtents.z * 2,
-    );
-    groundGeo.rotateX(-Math.PI / 2);
-
-    const groundMat = new THREE.MeshStandardMaterial({
-      map: createGroundTexture(),
-      roughness: 0.92,
-      metalness: 0.02,
+    const hazardMat = new THREE.MeshStandardMaterial({
+      color: 0xfacc15,
+      roughness: 0.55,
+      metalness: 0.08,
     });
-    const groundMesh = new THREE.Mesh(groundGeo, groundMat);
-    groundMesh.position.set(ground.center.x, 0, ground.center.z);
-    groundMesh.receiveShadow = true;
-    this.scene.add(groundMesh);
-
-    // Subtle dirt runway lane leading to the ramp for clear spatial sightline
-    const laneGeo = new THREE.PlaneGeometry(10, 120);
-    laneGeo.rotateX(-Math.PI / 2);
     const laneMat = new THREE.MeshStandardMaterial({
       color: 0x8a6d4f,
       roughness: 0.95,
       metalness: 0.0,
     });
-    const lane = new THREE.Mesh(laneGeo, laneMat);
-    lane.position.set(0, 0.015, -45);
-    lane.receiveShadow = true;
-    this.scene.add(lane);
 
-    // Build ramp & landing slope meshes directly from physics vertex/index buffers
-    for (const ramp of ramps) {
+    // Build deck box visuals directly from the exact physics box definitions
+    for (const box of boxes) {
+      const fullW = box.halfExtents.x * 2;
+      const fullH = box.halfExtents.y * 2;
+      const fullL = box.halfExtents.z * 2;
+
+      const geo = new THREE.BoxGeometry(fullW, fullH, fullL);
+      const topMat = new THREE.MeshStandardMaterial({
+        map: createGroundTexture(fullW / 6, fullL / 6),
+        roughness: 0.92,
+        metalness: 0.02,
+      });
+      const sideMat = new THREE.MeshStandardMaterial({
+        color: 0x474139,
+        roughness: 0.95,
+        metalness: 0.0,
+      });
+
+      const deckMesh = new THREE.Mesh(geo, [
+        sideMat,
+        sideMat,
+        topMat,
+        sideMat,
+        sideMat,
+        sideMat,
+      ]);
+      deckMesh.position.set(box.center.x, box.center.y, box.center.z);
+      deckMesh.receiveShadow = true;
+      deckMesh.castShadow = true;
+      this.scene.add(deckMesh);
+
+      if (box.isDeck) {
+        const topY = box.center.y + box.halfExtents.y;
+        const laneW = Math.min(12, fullW - 4);
+        const laneGeo = new THREE.PlaneGeometry(laneW, fullL);
+        laneGeo.rotateX(-Math.PI / 2);
+        const lane = new THREE.Mesh(laneGeo, laneMat);
+        lane.position.set(box.center.x, topY + 0.015, box.center.z);
+        lane.receiveShadow = true;
+        this.scene.add(lane);
+
+        // Edge strips highlighting open chasm drops
+        const stripGeo = new THREE.BoxGeometry(fullW, 0.08, 0.65);
+        if (box.edgeMarkerFront) {
+          const frontZ = box.center.z + box.halfExtents.z - 0.325;
+          const strip = new THREE.Mesh(stripGeo, hazardMat);
+          strip.position.set(box.center.x, topY + 0.02, frontZ);
+          strip.receiveShadow = true;
+          this.scene.add(strip);
+        }
+        if (box.edgeMarkerBack) {
+          const backZ = box.center.z - box.halfExtents.z + 0.325;
+          const strip = new THREE.Mesh(stripGeo, hazardMat);
+          strip.position.set(box.center.x, topY + 0.02, backZ);
+          strip.receiveShadow = true;
+          this.scene.add(strip);
+        }
+      }
+    }
+
+    // Build whoops, ramps, and landing slopes directly from physics vertex/index buffers
+    for (const meshData of meshes) {
       const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.BufferAttribute(ramp.vertices, 3));
-      geo.setIndex(new THREE.BufferAttribute(ramp.indices, 1));
+      geo.setAttribute('position', new THREE.BufferAttribute(meshData.vertices, 3));
+      geo.setIndex(new THREE.BufferAttribute(meshData.indices, 1));
       geo.computeVertexNormals();
 
       const mat = new THREE.MeshStandardMaterial({
-        color: ramp.color,
+        color: meshData.color,
         roughness: 0.78,
         metalness: 0.05,
       });
@@ -149,17 +199,47 @@ export class SceneManager {
       this.scene.add(mesh);
     }
 
-    // Distance marker posts along the run-up for speed & sightline cues
-    const postGeo = new THREE.BoxGeometry(0.25, 1.4, 0.25);
-    const postMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.6 });
-    const markerZs = [-12, -22, -32];
-    for (const z of markerZs) {
-      const left = new THREE.Mesh(postGeo, postMat);
-      left.position.set(-5.6, 0.7, z);
-      left.castShadow = true;
-      const right = left.clone();
-      right.position.x = 5.6;
-      this.scene.add(left, right);
+    // Build checkpoint arches from course definition
+    const pillarGeo = new THREE.BoxGeometry(0.42, 6.2, 0.42);
+    for (const cp of course.checkpoints) {
+      if (!cp.showArch) continue;
+
+      const span = Math.max(cp.halfWidth * 1.4, 12);
+      const archMat = new THREE.MeshStandardMaterial({
+        color: 0x94a3b8,
+        roughness: 0.45,
+        metalness: 0.25,
+      });
+
+      const leftPillar = new THREE.Mesh(pillarGeo, archMat);
+      leftPillar.position.set(-span * 0.5, cp.deckY + 3.1, cp.triggerZ);
+      leftPillar.castShadow = true;
+
+      const rightPillar = leftPillar.clone();
+      rightPillar.position.x = span * 0.5;
+
+      const barGeo = new THREE.BoxGeometry(span + 0.42, 0.5, 0.45);
+      const topBar = new THREE.Mesh(barGeo, archMat);
+      topBar.position.set(0, cp.deckY + 6.2, cp.triggerZ);
+      topBar.castShadow = true;
+
+      this.scene.add(leftPillar, rightPillar, topBar);
+      this.checkpointArches.push({ id: cp.id, material: archMat });
+    }
+  }
+
+  private updateCheckpointVisuals(checkpointIndex: number): void {
+    if (checkpointIndex === this.lastCheckpointIndex) return;
+    this.lastCheckpointIndex = checkpointIndex;
+
+    for (const arch of this.checkpointArches) {
+      if (arch.id <= checkpointIndex) {
+        arch.material.color.setHex(0x22c55e); // reached: green
+      } else if (arch.id === checkpointIndex + 1) {
+        arch.material.color.setHex(0xf97316); // next target: orange
+      } else {
+        arch.material.color.setHex(0x94a3b8); // future: slate
+      }
     }
   }
 
@@ -174,11 +254,11 @@ export class SceneManager {
 
     this.cameraPos
       .copy(pos)
-      .addScaledVector(this.flatForward, -7.8)
-      .add(new THREE.Vector3(0, 3.1, 0));
+      .addScaledVector(this.flatForward, -8.2)
+      .add(new THREE.Vector3(0, 3.2, 0));
     this.cameraTarget
       .copy(pos)
-      .addScaledVector(this.flatForward, 4.0)
+      .addScaledVector(this.flatForward, 4.5)
       .add(new THREE.Vector3(0, 0.7, 0));
 
     this.camera.position.copy(this.cameraPos);
@@ -189,9 +269,11 @@ export class SceneManager {
     interpPos: THREE.Vector3,
     interpQuat: THREE.Quaternion,
     bikeState: BikeState,
+    checkpointState: CheckpointState,
     frameDt: number,
   ): void {
     this.bikeMesh.update(interpPos, interpQuat, bikeState);
+    this.updateCheckpointVisuals(checkpointState.index);
 
     // Keep directional shadow frustum centered near the bike.
     this.sunLight.position.set(
@@ -215,17 +297,17 @@ export class SceneManager {
       this.flatForward.normalize();
     }
 
-    const followDist = 7.8 + Math.min(bikeState.speedMs * 0.08, 2.2);
-    const followHeight = 3.1 + Math.min(bikeState.airtime * 0.25, 1.0);
+    const followDist = 8.2 + Math.min(bikeState.speedMs * 0.09, 2.6);
+    const followHeight = 3.2 + Math.min(bikeState.airtime * 0.3, 1.3);
 
     this.desiredCameraPos
       .copy(interpPos)
       .addScaledVector(this.flatForward, -followDist);
-    this.desiredCameraPos.y = Math.max(interpPos.y + followHeight, 1.2);
+    this.desiredCameraPos.y = Math.max(interpPos.y + followHeight, -1.5);
 
     this.desiredLookTarget
       .copy(interpPos)
-      .addScaledVector(this.flatForward, 4.0);
+      .addScaledVector(this.flatForward, 4.5);
     this.desiredLookTarget.y += 0.65;
 
     const posDamp = 1 - Math.exp(-7.5 * frameDt);

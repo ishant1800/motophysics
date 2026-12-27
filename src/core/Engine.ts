@@ -74,11 +74,12 @@ export class Engine {
 
     const inputState = this.input.sample();
 
-    if (inputState.resetPressed) {
-      this.physics.resetBike();
-      this.accumulator = 0;
-      this.syncSnapshotsFromPhysics(true);
-      this.sceneManager.snapCamera(this.currPos, this.currQuat);
+    if (inputState.restartPressed) {
+      this.physics.restartCourse();
+      this.snapToCurrentState();
+    } else if (inputState.resetPressed) {
+      this.physics.respawnAtCheckpoint();
+      this.snapToCurrentState();
     }
 
     const fixedDt = this.physics.fixedTimestep;
@@ -88,9 +89,13 @@ export class Engine {
       this.prevPos.copy(this.currPos);
       this.prevQuat.copy(this.currQuat);
 
-      this.physics.step(inputState);
-      this.syncSnapshotsFromPhysics(false);
+      const respawned = this.physics.step(inputState);
+      if (respawned) {
+        this.snapToCurrentState();
+        break;
+      }
 
+      this.syncSnapshotsFromPhysics(false);
       this.accumulator -= fixedDt;
     }
 
@@ -99,9 +104,22 @@ export class Engine {
     this.interpQuat.copy(this.prevQuat).slerp(this.currQuat, alpha);
 
     const state = this.physics.getBikeState();
-    this.sceneManager.render(this.interpPos, this.interpQuat, state, frameDt);
-    this.hud.update(state, this.fps);
+    const checkpoint = this.physics.getCheckpointState();
+    this.sceneManager.render(
+      this.interpPos,
+      this.interpQuat,
+      state,
+      checkpoint,
+      frameDt,
+    );
+    this.hud.update(state, checkpoint, this.fps);
   };
+
+  private snapToCurrentState(): void {
+    this.accumulator = 0;
+    this.syncSnapshotsFromPhysics(true);
+    this.sceneManager.snapCamera(this.currPos, this.currQuat);
+  }
 
   private syncSnapshotsFromPhysics(resetPrev: boolean): void {
     const state = this.physics.getBikeState();

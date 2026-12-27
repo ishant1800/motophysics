@@ -4,9 +4,91 @@ export interface Vec3 {
   z: number;
 }
 
-export interface GroundPlaneData {
+export interface DeckSegment {
+  kind: 'deck';
+  name: string;
+  zStart: number;
+  zEnd: number;
+  width: number;
+  topY: number;
+  thickness: number;
+  color: number;
+  edgeMarkerFront?: boolean;
+  edgeMarkerBack?: boolean;
+}
+
+export interface WhoopsSegment {
+  kind: 'whoops';
+  name: string;
+  zStart: number;
+  width: number;
+  count: number;
+  wavelength: number;
+  amplitude: number;
+  baseY: number;
+  samplesPerWave: number;
+  color: number;
+}
+
+export interface RampSegment {
+  kind: 'ramp';
+  name: string;
+  zStart: number;
+  length: number;
+  width: number;
+  startY: number;
+  endY: number;
+  curvePower: number;
+  segments: number;
+  color: number;
+}
+
+export interface LandingSegment {
+  kind: 'landing';
+  name: string;
+  zStart: number;
+  backLength: number;
+  crestLength: number;
+  downLength: number;
+  width: number;
+  baseY: number;
+  height: number;
+  curvePower: number;
+  segments: number;
+  color: number;
+}
+
+export type CourseSegment =
+  | DeckSegment
+  | WhoopsSegment
+  | RampSegment
+  | LandingSegment;
+
+export interface CheckpointDef {
+  id: number;
+  label: string;
+  triggerZ: number;
+  spawn: Vec3;
+  halfWidth: number;
+  deckY: number;
+  showArch: boolean;
+}
+
+export interface CourseDefinition {
+  name: string;
+  fallRespawnY: number;
+  segments: CourseSegment[];
+  checkpoints: CheckpointDef[];
+}
+
+export interface TerrainBoxData {
+  name: string;
   center: Vec3;
   halfExtents: Vec3;
+  color: number;
+  isDeck: boolean;
+  edgeMarkerFront?: boolean;
+  edgeMarkerBack?: boolean;
 }
 
 export interface TerrainMeshData {
@@ -17,14 +99,176 @@ export interface TerrainMeshData {
 }
 
 export interface TerrainData {
-  ground: GroundPlaneData;
-  ramps: TerrainMeshData[];
+  course: CourseDefinition;
+  boxes: TerrainBoxData[];
+  meshes: TerrainMeshData[];
 }
 
 interface ProfilePoint {
   z: number;
   y: number;
 }
+
+/**
+ * Single source of truth for the Phase 2 stunt course.
+ * Both Rapier physics colliders and Three.js visual meshes are built from this data.
+ *
+ * Track runs along -Z:
+ *   Start (z = 0) -> Whoops (z = -16..-55) -> CP1 (z = -60)
+ *   -> Gap Jump (ramp -90..-104, 15m void -104..-119, landing -119..-149) -> CP2 (z = -156)
+ *   -> Mega Ramp (ramp -196..-222, 22m void -222..-244, landing -244..-292) -> Finish CP3 (z = -302)
+ */
+export const PHASE2_COURSE: CourseDefinition = {
+  name: 'MotoPhysics Stunt Course',
+  fallRespawnY: -6,
+  segments: [
+    // Deck 1: start straight, whoops bed, and gap jump approach
+    {
+      kind: 'deck',
+      name: 'deck-start-whoops',
+      zStart: 16,
+      zEnd: -104,
+      width: 24,
+      topY: 0,
+      thickness: 2,
+      color: 0x566848,
+      edgeMarkerBack: true,
+    },
+    // Section 1: Whoops
+    {
+      kind: 'whoops',
+      name: 'whoops-section',
+      zStart: -16,
+      width: 12,
+      count: 4,
+      wavelength: 9.0,
+      amplitude: 0.38,
+      baseY: 0,
+      samplesPerWave: 14,
+      color: 0xb8844c,
+    },
+    // Section 2: Gap jump takeoff ramp (ends flush with open 15m gap at z = -104)
+    {
+      kind: 'ramp',
+      name: 'gap-takeoff-ramp',
+      zStart: -90,
+      length: 14,
+      width: 12,
+      startY: 0,
+      endY: 3.2,
+      curvePower: 1.45,
+      segments: 24,
+      color: 0xd47834,
+    },
+    // Deck 2: gap landing and mega ramp approach (open void z = -104..-119)
+    {
+      kind: 'deck',
+      name: 'deck-gap-to-mega',
+      zStart: -119,
+      zEnd: -222,
+      width: 24,
+      topY: 0,
+      thickness: 2,
+      color: 0x566848,
+      edgeMarkerFront: true,
+      edgeMarkerBack: true,
+    },
+    // Section 2: Gap jump landing slope
+    {
+      kind: 'landing',
+      name: 'gap-landing-slope',
+      zStart: -119,
+      backLength: 0,
+      crestLength: 4,
+      downLength: 26,
+      width: 14,
+      baseY: 0,
+      height: 2.6,
+      curvePower: 1.3,
+      segments: 20,
+      color: 0x7c8f58,
+    },
+    // Section 3: Mega ramp (ends flush with open 22m mega gap at z = -222)
+    {
+      kind: 'ramp',
+      name: 'mega-takeoff-ramp',
+      zStart: -196,
+      length: 26,
+      width: 14,
+      startY: 0,
+      endY: 8.0,
+      curvePower: 1.55,
+      segments: 32,
+      color: 0xe05d2c,
+    },
+    // Deck 3: mega landing & finish run-out (open void z = -222..-244)
+    {
+      kind: 'deck',
+      name: 'deck-mega-landing',
+      zStart: -244,
+      zEnd: -340,
+      width: 30,
+      topY: 0,
+      thickness: 2,
+      color: 0x566848,
+      edgeMarkerFront: true,
+      edgeMarkerBack: true,
+    },
+    // Section 3: Mega ramp landing slope
+    {
+      kind: 'landing',
+      name: 'mega-landing-slope',
+      zStart: -244,
+      backLength: 0,
+      crestLength: 6,
+      downLength: 42,
+      width: 20,
+      baseY: 0,
+      height: 7.2,
+      curvePower: 1.35,
+      segments: 28,
+      color: 0x7c8f58,
+    },
+  ],
+  checkpoints: [
+    {
+      id: 0,
+      label: 'Start',
+      triggerZ: 0,
+      spawn: { x: 0, y: 1.5, z: 0 },
+      halfWidth: 12,
+      deckY: 0,
+      showArch: false,
+    },
+    {
+      id: 1,
+      label: 'Whoops',
+      triggerZ: -60,
+      spawn: { x: 0, y: 1.5, z: -60 },
+      halfWidth: 12,
+      deckY: 0,
+      showArch: true,
+    },
+    {
+      id: 2,
+      label: 'Gap Jump',
+      triggerZ: -156,
+      spawn: { x: 0, y: 1.5, z: -156 },
+      halfWidth: 12,
+      deckY: 0,
+      showArch: true,
+    },
+    {
+      id: 3,
+      label: 'Finish',
+      triggerZ: -302,
+      spawn: { x: 0, y: 1.5, z: -302 },
+      halfWidth: 15,
+      deckY: 0,
+      showArch: true,
+    },
+  ],
+};
 
 /**
  * Builds a closed solid prism extruded along X from a 2D (z, y) profile.
@@ -35,6 +279,7 @@ function buildExtrudedPrism(
   name: string,
   profile: ProfilePoint[],
   width: number,
+  bottomY: number,
   color: number,
 ): TerrainMeshData {
   const hw = width * 0.5;
@@ -60,34 +305,34 @@ function buildExtrudedPrism(
     pushTri(hw, p0.y, p0.z, hw, p1.y, p1.z, -hw, p1.y, p1.z);
 
     // Left side (-X outward normal)
-    if (p0.y > 0 || p1.y > 0) {
-      pushTri(-hw, p0.y, p0.z, -hw, p1.y, p1.z, -hw, 0, p0.z);
-      pushTri(-hw, 0, p0.z, -hw, p1.y, p1.z, -hw, 0, p1.z);
+    if (p0.y > bottomY || p1.y > bottomY) {
+      pushTri(-hw, p0.y, p0.z, -hw, p1.y, p1.z, -hw, bottomY, p0.z);
+      pushTri(-hw, bottomY, p0.z, -hw, p1.y, p1.z, -hw, bottomY, p1.z);
     }
 
     // Right side (+X outward normal)
-    if (p0.y > 0 || p1.y > 0) {
-      pushTri(hw, p0.y, p0.z, hw, 0, p0.z, hw, p1.y, p1.z);
-      pushTri(hw, 0, p0.z, hw, 0, p1.z, hw, p1.y, p1.z);
+    if (p0.y > bottomY || p1.y > bottomY) {
+      pushTri(hw, p0.y, p0.z, hw, bottomY, p0.z, hw, p1.y, p1.z);
+      pushTri(hw, bottomY, p0.z, hw, bottomY, p1.z, hw, p1.y, p1.z);
     }
 
     // Bottom surface (-Y outward normal)
-    pushTri(-hw, 0, p0.z, -hw, 0, p1.z, hw, 0, p0.z);
-    pushTri(hw, 0, p0.z, -hw, 0, p1.z, hw, 0, p1.z);
+    pushTri(-hw, bottomY, p0.z, -hw, bottomY, p1.z, hw, bottomY, p0.z);
+    pushTri(hw, bottomY, p0.z, -hw, bottomY, p1.z, hw, bottomY, p1.z);
   }
 
   // Front cap at profile[0] (+Z outward normal)
   const first = profile[0];
-  if (first.y > 0.001) {
-    pushTri(-hw, 0, first.z, hw, 0, first.z, -hw, first.y, first.z);
-    pushTri(hw, 0, first.z, hw, first.y, first.z, -hw, first.y, first.z);
+  if (first.y > bottomY + 0.001) {
+    pushTri(-hw, bottomY, first.z, hw, bottomY, first.z, -hw, first.y, first.z);
+    pushTri(hw, bottomY, first.z, hw, first.y, first.z, -hw, first.y, first.z);
   }
 
   // Back cap at profile[last] (-Z outward normal)
   const last = profile[profile.length - 1];
-  if (last.y > 0.001) {
-    pushTri(-hw, 0, last.z, -hw, last.y, last.z, hw, 0, last.z);
-    pushTri(hw, 0, last.z, -hw, last.y, last.z, hw, last.y, last.z);
+  if (last.y > bottomY + 0.001) {
+    pushTri(-hw, bottomY, last.z, -hw, last.y, last.z, hw, bottomY, last.z);
+    pushTri(hw, bottomY, last.z, -hw, last.y, last.z, hw, last.y, last.z);
   }
 
   return {
@@ -98,64 +343,131 @@ function buildExtrudedPrism(
   };
 }
 
-export function buildTerrainData(): TerrainData {
-  // Flat ground plane: top surface sits at exact y = 0.
-  const ground: GroundPlaneData = {
-    center: { x: 0, y: -1, z: -45 },
-    halfExtents: { x: 110, y: 1, z: 160 },
-  };
+function buildSegmentGeometry(segment: CourseSegment): {
+  box?: TerrainBoxData;
+  mesh?: TerrainMeshData;
+} {
+  switch (segment.kind) {
+    case 'deck': {
+      const length = Math.abs(segment.zStart - segment.zEnd);
+      const centerZ = (segment.zStart + segment.zEnd) * 0.5;
+      return {
+        box: {
+          name: segment.name,
+          center: {
+            x: 0,
+            y: segment.topY - segment.thickness * 0.5,
+            z: centerZ,
+          },
+          halfExtents: {
+            x: segment.width * 0.5,
+            y: segment.thickness * 0.5,
+            z: length * 0.5,
+          },
+          color: segment.color,
+          isDeck: true,
+          edgeMarkerFront: segment.edgeMarkerFront,
+          edgeMarkerBack: segment.edgeMarkerBack,
+        },
+      };
+    }
 
-  // Takeoff ramp: z = -32 -> -46 (14m long, 10m wide, 3.0m high)
-  // Smooth concave curve gives progressive suspension loading with an ~18° lip.
-  const rampStartZ = -32;
-  const rampLength = 14;
-  const rampHeight = 3.0;
-  const rampSegments = 24;
-  const rampProfile: ProfilePoint[] = [];
+    case 'whoops': {
+      const totalSamples = segment.count * segment.samplesPerWave;
+      const profile: ProfilePoint[] = [];
+      for (let i = 0; i <= totalSamples; i++) {
+        const waveT = i / segment.samplesPerWave;
+        const z = segment.zStart - waveT * segment.wavelength;
+        const y =
+          segment.baseY +
+          segment.amplitude * 0.5 * (1 - Math.cos(Math.PI * 2 * waveT));
+        profile.push({ z, y });
+      }
+      return {
+        mesh: buildExtrudedPrism(
+          segment.name,
+          profile,
+          segment.width,
+          segment.baseY,
+          segment.color,
+        ),
+      };
+    }
 
-  for (let i = 0; i <= rampSegments; i++) {
-    const t = i / rampSegments;
-    const z = rampStartZ - t * rampLength;
-    const y = rampHeight * Math.pow(t, 1.45);
-    rampProfile.push({ z, y });
+    case 'ramp': {
+      const profile: ProfilePoint[] = [];
+      for (let i = 0; i <= segment.segments; i++) {
+        const t = i / segment.segments;
+        const z = segment.zStart - t * segment.length;
+        const y =
+          segment.startY +
+          (segment.endY - segment.startY) * Math.pow(t, segment.curvePower);
+        profile.push({ z, y });
+      }
+      return {
+        mesh: buildExtrudedPrism(
+          segment.name,
+          profile,
+          segment.width,
+          segment.startY,
+          segment.color,
+        ),
+      };
+    }
+
+    case 'landing': {
+      const profile: ProfilePoint[] = [];
+      const topY = segment.baseY + segment.height;
+
+      if (segment.backLength > 0) {
+        const backSteps = 4;
+        for (let i = 0; i < backSteps; i++) {
+          const t = i / backSteps;
+          profile.push({
+            z: segment.zStart - t * segment.backLength,
+            y: segment.baseY + segment.height * t,
+          });
+        }
+      }
+
+      const crestStartZ = segment.zStart - segment.backLength;
+      profile.push({ z: crestStartZ, y: topY });
+
+      const crestEndZ = crestStartZ - segment.crestLength;
+      if (segment.crestLength > 0) {
+        profile.push({ z: crestEndZ, y: topY });
+      }
+
+      for (let i = 1; i <= segment.segments; i++) {
+        const t = i / segment.segments;
+        profile.push({
+          z: crestEndZ - t * segment.downLength,
+          y: segment.baseY + segment.height * Math.pow(1 - t, segment.curvePower),
+        });
+      }
+
+      return {
+        mesh: buildExtrudedPrism(
+          segment.name,
+          profile,
+          segment.width,
+          segment.baseY,
+          segment.color,
+        ),
+      };
+    }
+  }
+}
+
+export function buildTerrainData(course: CourseDefinition = PHASE2_COURSE): TerrainData {
+  const boxes: TerrainBoxData[] = [];
+  const meshes: TerrainMeshData[] = [];
+
+  for (const segment of course.segments) {
+    const built = buildSegmentGeometry(segment);
+    if (built.box) boxes.push(built.box);
+    if (built.mesh) meshes.push(built.mesh);
   }
 
-  const takeoffRamp = buildExtrudedPrism('takeoff-ramp', rampProfile, 10, 0xd47834);
-
-  // Landing slope: gentle backslope (-54 -> -58), short crest (-58 -> -60),
-  // concave downslope (-60 -> -88) for forgiving landings across 14-24 m/s.
-  const landingProfile: ProfilePoint[] = [];
-  const backStartZ = -54;
-  const backLength = 4;
-  const landingHeight = 3.0;
-  const backSegments = 4;
-
-  for (let i = 0; i < backSegments; i++) {
-    const t = i / backSegments;
-    landingProfile.push({
-      z: backStartZ - t * backLength,
-      y: landingHeight * t,
-    });
-  }
-
-  landingProfile.push({ z: -58, y: landingHeight });
-  landingProfile.push({ z: -60, y: landingHeight });
-
-  const downStartZ = -60;
-  const downLength = 28;
-  const downSegments = 20;
-  for (let i = 1; i <= downSegments; i++) {
-    const t = i / downSegments;
-    landingProfile.push({
-      z: downStartZ - t * downLength,
-      y: landingHeight * Math.pow(1 - t, 1.3),
-    });
-  }
-
-  const landingSlope = buildExtrudedPrism('landing-slope', landingProfile, 14, 0x7c8f58);
-
-  return {
-    ground,
-    ramps: [takeoffRamp, landingSlope],
-  };
+  return { course, boxes, meshes };
 }

@@ -1,13 +1,26 @@
 import RAPIER from '@dimforge/rapier3d-compat';
 import type { InputState } from '../core/InputManager.ts';
 import { BikeController, type BikeState } from './BikeController.ts';
-import { buildTerrainData, type TerrainData } from './TerrainBuilder.ts';
+import {
+  buildTerrainData,
+  PHASE2_COURSE,
+  type CourseDefinition,
+  type TerrainData,
+} from './TerrainBuilder.ts';
+
+export interface CheckpointState {
+  index: number;
+  total: number;
+  label: string;
+}
 
 export class PhysicsWorld {
   readonly world: RAPIER.World;
   readonly terrain: TerrainData;
   readonly bike: BikeController;
   readonly fixedTimestep = 1 / 60;
+
+  private checkpointIndex = 0;
 
   private constructor(world: RAPIER.World, terrain: TerrainData) {
     this.world = world;
@@ -16,44 +29,96 @@ export class PhysicsWorld {
 
     this.createTerrainColliders();
     this.bike = new BikeController(this.world);
+    this.bike.reset(this.getCurrentSpawn());
   }
 
-  static async create(): Promise<PhysicsWorld> {
+  static async create(course: CourseDefinition = PHASE2_COURSE): Promise<PhysicsWorld> {
     await RAPIER.init();
     const world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
-    const terrain = buildTerrainData();
+    const terrain = buildTerrainData(course);
     return new PhysicsWorld(world, terrain);
   }
 
   private createTerrainColliders(): void {
-    const { ground, ramps } = this.terrain;
+    const { boxes, meshes } = this.terrain;
 
-    const groundDesc = RAPIER.ColliderDesc.cuboid(
-      ground.halfExtents.x,
-      ground.halfExtents.y,
-      ground.halfExtents.z,
-    )
-      .setTranslation(ground.center.x, ground.center.y, ground.center.z)
-      .setFriction(0.95)
-      .setRestitution(0.0);
-    this.world.createCollider(groundDesc);
+    for (const box of boxes) {
+      const boxDesc = RAPIER.ColliderDesc.cuboid(
+        box.halfExtents.x,
+        box.halfExtents.y,
+        box.halfExtents.z,
+      )
+        .setTranslation(box.center.x, box.center.y, box.center.z)
+        .setFriction(0.95)
+        .setRestitution(0.0);
+      this.world.createCollider(boxDesc);
+    }
 
-    for (const ramp of ramps) {
-      const rampDesc = RAPIER.ColliderDesc.trimesh(ramp.vertices, ramp.indices)
+    for (const mesh of meshes) {
+      const meshDesc = RAPIER.ColliderDesc.trimesh(mesh.vertices, mesh.indices)
         .setFriction(0.9)
         .setRestitution(0.0);
-      this.world.createCollider(rampDesc);
+      this.world.createCollider(meshDesc);
     }
   }
 
-  step(input: InputState): void {
+  private getCurrentSpawn() {
+    const checkpoints = this.terrain.course.checkpoints;
+    return checkpoints[this.checkpointIndex].spawn;
+  }
+
+  /**
+   * Advances physics by one fixed timestep.
+   * Returns true if the bike fell out of bounds and respawned at the last checkpoint.
+   */
+  step(input: InputState): boolean {
     this.bike.step(input, this.fixedTimestep);
     this.world.step();
     this.bike.syncState();
+
+    const state = this.bike.getState();
+    const { checkpoints, fallRespawnY } = this.terrain.course;
+
+    // Advance checkpoint progression monotonically when crossing trigger planes.
+    while (this.checkpointIndex + 1 < checkpoints.length) {
+      const next = checkpoints[this.checkpointIndex + 1];
+      if (
+        state.position.z <= next.triggerZ &&
+        Math.abs(state.position.x) <= next.halfWidth &&
+        state.position.y >= next.deckY - 1.5
+      ) {
+        this.checkpointIndex += 1;
+      } else {
+        break;
+      }
+    }
+
+    // Falling into a gap or off the deck respawns at the last reached checkpoint.
+    if (state.position.y < fallRespawnY) {
+      this.respawnAtCheckpoint();
+      return true;
+    }
+
+    return false;
   }
 
-  resetBike(): void {
-    this.bike.reset();
+  respawnAtCheckpoint(): void {
+    this.bike.reset(this.getCurrentSpawn());
+  }
+
+  restartCourse(): void {
+    this.checkpointIndex = 0;
+    this.bike.reset(this.getCurrentSpawn());
+  }
+
+  getCheckpointState(): CheckpointState {
+    const checkpoints = this.terrain.course.checkpoints;
+    const current = checkpoints[this.checkpointIndex];
+    return {
+      index: this.checkpointIndex,
+      total: checkpoints.length - 1,
+      label: current.label,
+    };
   }
 
   getBikeState(): BikeState {
