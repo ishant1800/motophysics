@@ -360,7 +360,7 @@ export class SceneManager {
   private readonly bikeForward = new THREE.Vector3();
   private readonly upAxis = new THREE.Vector3(0, 1, 0);
   private readonly groundNormalVec = new THREE.Vector3(0, 1, 0);
-  private readonly exhaustLocal = new THREE.Vector3(0.18, 0.14, 1.05);
+  private readonly exhaustLocal = new THREE.Vector3(0, 0.295, 0.94);
   private readonly exhaustWorld = new THREE.Vector3();
   private readonly exhaustUv = new THREE.Vector2(0.5, 0.5);
   private readonly bikeProjPos = new THREE.Vector3();
