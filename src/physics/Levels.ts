@@ -15,7 +15,7 @@ export const SKYBRIDGE_GAPS_COURSE: CourseDefinition = {
   id: 'level-2',
   name: 'Skybridge Gaps',
   fallRespawnY: -6,
-  targetTimes: { gold: 29.5, silver: 34.0, bronze: 42.0 },
+  targetTimes: { gold: 29.0, silver: 33.5, bronze: 41.5 },
   segments: [
     // Deck 1: Fast start straight & approach to Gap 1 (0m elevation)
     {
@@ -302,7 +302,7 @@ export const APEX_GAUNTLET_COURSE: CourseDefinition = {
   id: 'level-3',
   name: 'Apex Gauntlet',
   fallRespawnY: -6,
-  targetTimes: { gold: 30.0, silver: 34.5, bronze: 43.0 },
+  targetTimes: { gold: 29.5, silver: 34.0, bronze: 42.5 },
   segments: [
     // Deck 1: Start -> Double-set rhythm whoops -> CP1 -> Approach to Gap 1
     {
@@ -517,7 +517,7 @@ export const APEX_GAUNTLET_COURSE: CourseDefinition = {
 
 export const LEVEL_1: CourseDefinition = {
   ...PHASE2_COURSE,
-  targetTimes: { gold: 16.5, silver: 19.0, bronze: 24.0 },
+  targetTimes: { gold: 16.0, silver: 18.5, bronze: 23.5 },
 };
 export const LEVEL_2: CourseDefinition = SKYBRIDGE_GAPS_COURSE;
 export const LEVEL_3: CourseDefinition = APEX_GAUNTLET_COURSE;

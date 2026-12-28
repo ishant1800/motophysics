@@ -68,6 +68,9 @@ export const BIKE_CONFIG = {
 
   // Longitudinal tire forces
   engineForce: 3100, // N (rear wheel drive)
+  lowEndTorqueBoost: 0.38, // extra launch torque multiplier at 0 m/s, tapering smoothly to 0
+  lowEndFadeSpeed: 20.0, // m/s (~72 km/h) where low-end boost fades back to 1.0x
+  launchTireGripBoost: 0.5, // extra rear drive traction at 0 m/s so launch torque hooks up
   reverseForce: 900, // N (when S held at near-stop)
   maxSpeed: 30, // m/s (~108 km/h)
   frontBrakeForce: 1900, // N
@@ -504,10 +507,14 @@ export class BikeController {
 
     // Longitudinal tire force: drive, brake, rear brake, rolling resistance.
     let longForce = 0;
+    let launchBlend = 0;
 
     if (!isFront && input.throttle > 0) {
       const speedLimiter = clamp(1 - forwardSpeed / cfg.maxSpeed, 0, 1);
-      longForce += input.throttle * cfg.engineForce * (0.25 + 0.75 * speedLimiter);
+      const fadeT = clamp(1 - Math.max(forwardSpeed, 0) / cfg.lowEndFadeSpeed, 0, 1);
+      launchBlend = fadeT * fadeT; // smooth quadratic taper to 0 at lowEndFadeSpeed
+      const lowEndMult = 1 + cfg.lowEndTorqueBoost * launchBlend;
+      longForce += input.throttle * cfg.engineForce * lowEndMult * (0.25 + 0.75 * speedLimiter);
     }
 
     if (input.brake > 0) {
@@ -536,8 +543,10 @@ export class BikeController {
       latForce *= cfg.rearBrakeGripFactor;
     }
 
-    // Simple friction circle clamp based on normal load.
-    const maxTireForce = Math.max(suspensionForce, staticWheelWeight * 0.2) * cfg.tireFrictionCoeff;
+    // Simple friction circle clamp based on normal load (extra rear launch bite tapers out by lowEndFadeSpeed).
+    const driveGripMult = !isFront && longForce > 0 ? 1 + cfg.launchTireGripBoost * launchBlend : 1;
+    const maxTireForce =
+      Math.max(suspensionForce, staticWheelWeight * 0.2) * cfg.tireFrictionCoeff * driveGripMult;
     const totalTireMag = Math.hypot(longForce, latForce);
     if (totalTireMag > maxTireForce && totalTireMag > 1e-5) {
       const scale = maxTireForce / totalTireMag;
