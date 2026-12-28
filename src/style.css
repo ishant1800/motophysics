@@ -231,3 +231,429 @@ canvas {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
 }
+
+/* Neon City arcade glassmorphic HUD theme (scoped strictly to data-theme='neon') */
+.hud[data-theme='neon'] .hud-panel {
+  background: rgba(9, 11, 28, 0.7);
+  border-color: rgba(0, 240, 255, 0.35);
+  box-shadow: 0 0 22px rgba(0, 240, 255, 0.14), inset 0 0 18px rgba(255, 42, 157, 0.08);
+  backdrop-filter: blur(12px);
+}
+
+.hud[data-theme='neon'] .hud-title {
+  color: #00f0ff;
+  text-shadow: 0 0 10px rgba(0, 240, 255, 0.55);
+}
+
+.hud[data-theme='neon'] .hud-header-row {
+  border-bottom-color: rgba(0, 240, 255, 0.22);
+}
+
+.hud[data-theme='neon'] .hud-value-accent {
+  color: #ff4eb8;
+  text-shadow: 0 0 10px rgba(255, 42, 157, 0.45);
+}
+
+.hud[data-theme='neon'] .hud-bar-fill {
+  background: linear-gradient(90deg, #00f0ff, #ff2a9d);
+  box-shadow: 0 0 8px rgba(0, 240, 255, 0.45);
+}
+
+.hud[data-theme='neon'] .hud-bar-fill[data-grounded='false'] {
+  background: #475569;
+  box-shadow: none;
+}
+
+.hud[data-theme='neon'] .hud-toggle-btn[data-enabled='true'] {
+  border-color: rgba(0, 240, 255, 0.65);
+  color: #67e8f9;
+  box-shadow: 0 0 10px rgba(0, 240, 255, 0.22);
+}
+
+.hud[data-theme='neon'] .hud-controls {
+  background: rgba(9, 11, 28, 0.7);
+  border-color: rgba(255, 42, 157, 0.35);
+  box-shadow: 0 0 18px rgba(255, 42, 157, 0.14);
+}
+
+.hud-speedo {
+  position: relative;
+  width: 128px;
+  height: 128px;
+  border-radius: 50%;
+  background: rgba(9, 11, 28, 0.72);
+  border: 1px solid rgba(0, 240, 255, 0.38);
+  box-shadow: 0 0 24px rgba(0, 240, 255, 0.18), inset 0 0 16px rgba(255, 42, 157, 0.12);
+  backdrop-filter: blur(12px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.hud-speedo-svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.hud-speedo-track {
+  fill: none;
+  stroke: rgba(148, 163, 184, 0.22);
+  stroke-width: 8;
+  stroke-linecap: round;
+}
+
+.hud-speedo-arc {
+  fill: none;
+  stroke-width: 8;
+  stroke-linecap: round;
+  filter: drop-shadow(0 0 6px rgba(0, 240, 255, 0.55));
+  transition: stroke-dasharray 60ms linear;
+}
+
+.hud-speedo-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+}
+
+.hud-speedo-num {
+  font-size: 30px;
+  font-weight: 800;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: #f8fafc;
+  text-shadow: 0 0 14px rgba(0, 240, 255, 0.55);
+}
+
+.hud-speedo-unit {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: #67e8f9;
+}
+
+/* Race Timer, Countdown, Split Delta Toast, Title & Finish Overlays */
+.hud-timer-pill {
+  position: fixed;
+  top: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 7px 20px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  backdrop-filter: blur(10px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms ease;
+}
+
+.hud-timer-pill[data-visible='true'] {
+  opacity: 1;
+}
+
+.hud-timer-value {
+  font-size: 24px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  color: #f8fafc;
+  letter-spacing: 0.04em;
+  line-height: 1.05;
+}
+
+.hud-timer-cp {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: #f97316;
+  text-transform: uppercase;
+}
+
+.hud-split-toast {
+  position: fixed;
+  top: 82px;
+  left: 50%;
+  transform: translateX(-50%) translateY(-6px);
+  padding: 6px 15px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.86);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  color: #f8fafc;
+  font-size: 14px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.05em;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 140ms ease, transform 140ms ease;
+}
+
+.hud-split-toast[data-visible='true'] {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+
+.hud-split-toast[data-delta='ahead'] {
+  border-color: rgba(34, 197, 94, 0.8);
+  color: #86efac;
+}
+
+.hud-split-toast[data-delta='behind'] {
+  border-color: rgba(239, 68, 68, 0.8);
+  color: #fca5a5;
+}
+
+.hud-toast {
+  top: 124px;
+}
+
+.hud-countdown {
+  position: fixed;
+  top: 42%;
+  left: 50%;
+  transform: translate(-50%, -50%) scale(0.92);
+  font-size: 96px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  color: #f8fafc;
+  text-shadow: 0 4px 28px rgba(0, 0, 0, 0.65);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease, transform 120ms ease;
+}
+
+.hud-countdown[data-visible='true'] {
+  opacity: 1;
+  transform: translate(-50%, -50%) scale(1);
+}
+
+.hud-countdown[data-go='true'] {
+  color: #4ade80;
+}
+
+.hud-overlay {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 180ms ease;
+}
+
+.hud-overlay[data-visible='true'] {
+  opacity: 1;
+  pointer-events: auto;
+  background: rgba(5, 8, 22, 0.34);
+}
+
+.hud-modal {
+  min-width: 340px;
+  max-width: 440px;
+  padding: 28px 32px;
+  border-radius: 16px;
+  background: rgba(15, 23, 42, 0.86);
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(14px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  color: #f8fafc;
+  text-align: center;
+}
+
+.hud-modal-eyebrow {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.24em;
+  color: #f97316;
+}
+
+.hud-modal-title {
+  font-size: 38px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  line-height: 1.05;
+}
+
+.hud-modal-legend {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 7px 14px;
+  font-size: 12px;
+  color: #cbd5e1;
+  max-width: 340px;
+  margin: 4px 0 6px;
+}
+
+.hud-modal-legend kbd {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(248, 250, 252, 0.14);
+  border: 1px solid rgba(248, 250, 252, 0.24);
+  color: #f8fafc;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
+
+.hud-primary-btn {
+  pointer-events: auto;
+  cursor: pointer;
+  margin-top: 4px;
+  padding: 12px 36px;
+  border-radius: 999px;
+  border: 1px solid rgba(249, 115, 22, 0.85);
+  background: linear-gradient(135deg, #f97316, #ea580c);
+  color: #ffffff;
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: 0.16em;
+  transition: transform 120ms ease, filter 120ms ease;
+}
+
+.hud-primary-btn:hover {
+  transform: scale(1.04);
+  filter: brightness(1.08);
+}
+
+.hud-pb-badge {
+  display: none;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgba(34, 197, 94, 0.18);
+  border: 1px solid rgba(34, 197, 94, 0.8);
+  color: #86efac;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+}
+
+.hud-pb-badge[data-visible='true'] {
+  display: inline-block;
+}
+
+.hud-finish-stats {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.hud-finish-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 8px;
+  border-radius: 10px;
+  background: rgba(30, 41, 59, 0.65);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+}
+
+.hud-finish-val {
+  font-size: 16px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-finish-splits {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+.hud-split-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 13px;
+}
+
+.hud-split-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-split-delta {
+  font-weight: 700;
+  font-size: 12px;
+  min-width: 56px;
+  text-align: right;
+}
+
+.hud-split-ahead {
+  color: #4ade80;
+}
+
+.hud-split-behind {
+  color: #f87171;
+}
+
+.hud-split-none {
+  color: #64748b;
+}
+
+/* Neon City overrides for overlays & timer */
+.hud[data-theme='neon'] .hud-timer-pill {
+  background: rgba(9, 11, 28, 0.72);
+  border-color: rgba(0, 240, 255, 0.42);
+  box-shadow: 0 0 20px rgba(0, 240, 255, 0.16);
+}
+
+.hud[data-theme='neon'] .hud-timer-cp {
+  color: #67e8f9;
+}
+
+.hud[data-theme='neon'] .hud-countdown {
+  color: #e0fbff;
+  text-shadow: 0 0 28px rgba(0, 240, 255, 0.75);
+}
+
+.hud[data-theme='neon'] .hud-countdown[data-go='true'] {
+  color: #00ffaa;
+  text-shadow: 0 0 32px rgba(0, 255, 170, 0.85);
+}
+
+.hud[data-theme='neon'] .hud-modal {
+  background: rgba(9, 11, 28, 0.82);
+  border-color: rgba(0, 240, 255, 0.45);
+  box-shadow: 0 0 40px rgba(0, 240, 255, 0.2), inset 0 0 28px rgba(255, 42, 157, 0.1);
+}
+
+.hud[data-theme='neon'] .hud-modal-eyebrow {
+  color: #00f0ff;
+}
+
+.hud[data-theme='neon'] .hud-modal-title {
+  text-shadow: 0 0 24px rgba(0, 240, 255, 0.45);
+}
+
+.hud[data-theme='neon'] .hud-primary-btn {
+  border-color: rgba(0, 240, 255, 0.9);
+  background: linear-gradient(135deg, #00d2ff, #ff2a9d);
+  box-shadow: 0 0 22px rgba(0, 240, 255, 0.35);
+}
+
+/* Keep Title/Finish overlays uncluttered by bottom controls bar */
+.hud[data-race-state='TITLE'] .hud-controls,
+.hud[data-race-state='FINISHED'] .hud-controls {
+  opacity: 0;
+}

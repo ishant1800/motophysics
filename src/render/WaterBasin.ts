@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { Reflector } from 'three/examples/jsm/objects/Reflector.js';
+import type { SceneTheme } from './Theme.ts';
 
 const BASIN_WIDTH = 170;
 const BASIN_LENGTH = 190;
@@ -58,6 +59,7 @@ function createWaterReflectorShader(
   sunDir: THREE.Vector3,
   fogColor: THREE.Color,
   fogDensity: number,
+  isNeon: boolean,
 ) {
   return {
     name: 'WaterReflectorShader',
@@ -72,7 +74,7 @@ function createWaterReflectorShader(
       uSunDir: { value: sunDir.clone().normalize() },
       uFogColor: { value: fogColor.clone() },
       uFogDensity: { value: fogDensity },
-      uWaterTint: { value: new THREE.Color(0x2a88a8) },
+      uWaterTint: { value: new THREE.Color(isNeon ? 0x071833 : 0x2a88a8) },
     },
     vertexShader: /* glsl */ `
       uniform mat4 textureMatrix;
@@ -156,6 +158,7 @@ function createWaterReflectorShader(
 function createCausticsBedMaterial(
   fogColor: THREE.Color,
   fogDensity: number,
+  isNeon: boolean,
 ): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
@@ -165,9 +168,9 @@ function createCausticsBedMaterial(
       uBasinBounds: { value: new THREE.Vector4(BASIN_CENTER_X, BASIN_CENTER_Z, BASIN_WIDTH, BASIN_LENGTH) },
       uFogColor: { value: fogColor.clone() },
       uFogDensity: { value: fogDensity },
-      uDeepSand: { value: new THREE.Color(0x1b667a) },
-      uBrightSand: { value: new THREE.Color(0x4ba3ad) },
-      uCausticColor: { value: new THREE.Color(0xa6f2ff) },
+      uDeepSand: { value: new THREE.Color(isNeon ? 0x05091a : 0x1b667a) },
+      uBrightSand: { value: new THREE.Color(isNeon ? 0x12264e : 0x4ba3ad) },
+      uCausticColor: { value: new THREE.Color(isNeon ? 0x1ee6ff : 0xa6f2ff) },
     },
     vertexShader: /* glsl */ `
       varying vec3 vWorldPos;
@@ -285,7 +288,9 @@ export class WaterBasin {
     sunDir: THREE.Vector3,
     fogColor: THREE.Color,
     fogDensity: number,
+    theme: SceneTheme = 'day',
   ) {
+    const isNeon = theme === 'neon';
     // 1. Ping-pong 256×256 half-float heightfield targets
     const rtOpts: THREE.RenderTargetOptions = {
       type: THREE.HalfFloatType,
@@ -322,7 +327,7 @@ export class WaterBasin {
     // 2. Submerged riverbed with animated Voronoi/dual-wave caustics
     const bedGeo = new THREE.PlaneGeometry(BASIN_WIDTH, BASIN_LENGTH);
     bedGeo.rotateX(-Math.PI / 2);
-    this.bedMat = createCausticsBedMaterial(fogColor, fogDensity);
+    this.bedMat = createCausticsBedMaterial(fogColor, fogDensity, isNeon);
     this.bedMat.uniforms.tRipple.value = this.rippleTargets[0].texture;
     this.bedMesh = new THREE.Mesh(bedGeo, this.bedMat);
     this.bedMesh.position.set(BASIN_CENTER_X, SUBMERGED_BED_Y, BASIN_CENTER_Z);
@@ -337,9 +342,9 @@ export class WaterBasin {
       clipBias: 0.004,
       textureWidth: reflWidth,
       textureHeight: reflHeight,
-      color: 0x9bd7e8,
+      color: isNeon ? 0x86c8f5 : 0x9bd7e8,
       multisample: 0,
-      shader: createWaterReflectorShader(sunDir, fogColor, fogDensity),
+      shader: createWaterReflectorShader(sunDir, fogColor, fogDensity, isNeon),
     });
     this.reflector.rotation.x = -Math.PI / 2;
     this.reflector.position.set(BASIN_CENTER_X, WATER_SURFACE_Y, BASIN_CENTER_Z);
@@ -353,11 +358,11 @@ export class WaterBasin {
     const lowGeo = new THREE.PlaneGeometry(BASIN_WIDTH, BASIN_LENGTH);
     lowGeo.rotateX(-Math.PI / 2);
     this.lowWaterMat = new THREE.MeshStandardMaterial({
-      color: 0x2d8dad,
+      color: isNeon ? 0x0a2548 : 0x2d8dad,
       transparent: true,
-      opacity: 0.34,
-      roughness: 0.18,
-      metalness: 0.1,
+      opacity: isNeon ? 0.45 : 0.34,
+      roughness: 0.16,
+      metalness: isNeon ? 0.35 : 0.1,
       depthWrite: false,
     });
     this.lowWaterMesh = new THREE.Mesh(lowGeo, this.lowWaterMat);

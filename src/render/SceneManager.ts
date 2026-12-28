@@ -8,7 +8,9 @@ import { CSM } from 'three/examples/jsm/csm/CSM.js';
 import type { TerrainData, TerrainMeshData } from '../physics/TerrainBuilder.ts';
 import type { BikeState } from '../physics/BikeController.ts';
 import type { CheckpointState } from '../physics/PhysicsWorld.ts';
+import type { InterpolatedGhostPose } from '../core/RaceManager.ts';
 import { BikeMesh, applySurfaceShader } from './BikeMesh.ts';
+import { GhostBike } from './GhostBike.ts';
 import { ParticlePool } from './ParticlePool.ts';
 import { ProceduralTextureLibrary, type PBRTextureSet } from './ProceduralTextures.ts';
 import { RoadsideProps } from './RoadsideProps.ts';
@@ -16,10 +18,12 @@ import { WaterBasin } from './WaterBasin.ts';
 import { HeatHazePass } from './HeatHazePass.ts';
 import { GodRaysPass } from './GodRaysPass.ts';
 import { MotionBlurPass } from './MotionBlurPass.ts';
+import { resolveTheme, type SceneTheme } from './Theme.ts';
 
 export type RenderQuality = 'high' | 'low';
 
 interface CheckpointArchVisual {
+  
   id: number;
   material: THREE.MeshStandardMaterial;
 }
@@ -158,7 +162,8 @@ function buildDirtLaneGeometry(width: number, length: number): THREE.BufferGeome
 }
 
 /** Procedural daylight sky dome with height-attenuated horizon haze and solar Mie scatter. */
-function createSkyDome(sunDir: THREE.Vector3): THREE.Mesh {
+function createSkyDome(sunDir: THREE.Vector3, theme: SceneTheme): THREE.Mesh {
+  const isNeon = theme === 'neon';
   const geo = new THREE.SphereGeometry(520, 24, 16);
   const mat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
@@ -166,10 +171,10 @@ function createSkyDome(sunDir: THREE.Vector3): THREE.Mesh {
     fog: false,
     uniforms: {
       uSunDir: { value: sunDir.clone().normalize() },
-      uZenithColor: { value: new THREE.Color(0x2867b2) },
-      uHorizonColor: { value: new THREE.Color(0x7fb0d9) },
-      uGroundHazeColor: { value: new THREE.Color(0x9bc2e0) },
-      uSunColor: { value: new THREE.Color(0xfff1cc) },
+      uZenithColor: { value: new THREE.Color(isNeon ? 0x06071a : 0x2867b2) },
+      uHorizonColor: { value: new THREE.Color(isNeon ? 0x1b1042 : 0x7fb0d9) },
+      uGroundHazeColor: { value: new THREE.Color(isNeon ? 0x0e0a26 : 0x9bc2e0) },
+      uSunColor: { value: new THREE.Color(isNeon ? 0xb8d8ff : 0xfff1cc) },
     },
     vertexShader: `
       varying vec3 vWorldDir;
@@ -211,10 +216,11 @@ function createSkyDome(sunDir: THREE.Vector3): THREE.Mesh {
 }
 
 /** Soft volumetric light-shaft cones angled strictly along the directional sun light. */
-function createLightShafts(sunDir: THREE.Vector3): {
+function createLightShafts(sunDir: THREE.Vector3, theme: SceneTheme): {
   group: THREE.Group;
   material: THREE.ShaderMaterial;
 } {
+  const isNeon = theme === 'neon';
   const group = new THREE.Group();
   const shaftMat = new THREE.ShaderMaterial({
     transparent: true,
@@ -223,9 +229,9 @@ function createLightShafts(sunDir: THREE.Vector3): {
     side: THREE.FrontSide,
     fog: false,
     uniforms: {
-      uColor: { value: new THREE.Color(0xffe7b8) },
+      uColor: { value: new THREE.Color(isNeon ? 0x6d5dfc : 0xffe7b8) },
       uTime: { value: 0 },
-      uOpacity: { value: 0.026 },
+      uOpacity: { value: isNeon ? 0.032 : 0.026 },
     },
     vertexShader: `
       varying vec2 vUv;
@@ -292,7 +298,9 @@ export class SceneManager {
   readonly renderer: THREE.WebGLRenderer;
   readonly textures = new ProceduralTextureLibrary();
   readonly bikeMesh: BikeMesh;
+  readonly ghostBike: GhostBike;
   readonly particles: ParticlePool;
+  readonly theme: SceneTheme;
 
   private readonly composer: EffectComposer;
   private readonly heatHazePass: HeatHazePass;
@@ -305,9 +313,14 @@ export class SceneManager {
   private readonly waterBasin: WaterBasin;
   private readonly roadsideProps: RoadsideProps;
   private readonly csm: CSM;
-  private readonly cubeRenderTarget: THREE.WebGLCubeRenderTarget;
+  private readonly cubeRenderTargets: [THREE.WebGLCubeRenderTarget, THREE.WebGLCubeRenderTarget];
+  private cubeTargetIndex = 0;
   private readonly cubeCamera: THREE.CubeCamera;
   private readonly lastCubePos = new THREE.Vector3(0, -999, 0);
+  private readonly wetRoadMaterials: THREE.MeshStandardMaterial[] = [];
+  private readonly chevronTextures: THREE.CanvasTexture[] = [];
+  private readonly ownedMaterials: THREE.Material[] = [];
+  private readonly ownedGeometries: THREE.BufferGeometry[] = [];
   private cubeFrameCounter = 0;
 
   private readonly sunDir = new THREE.Vector3(28, 42, 24).normalize();
@@ -334,10 +347,18 @@ export class SceneManager {
   private elapsed = 0;
   private lastCheckpointIndex = -1;
 
-  constructor(container: HTMLElement, terrain: TerrainData) {
-    // Horizon aerial perspective fog tuned to match sky dome gradient
-    this.scene.background = new THREE.Color(0x7fb0d9);
-    this.scene.fog = new THREE.FogExp2(0x7fb0d9, 0.0026);
+  constructor(
+    container: HTMLElement,
+    terrain: TerrainData,
+    theme: SceneTheme = resolveTheme(),
+  ) {
+    this.theme = theme;
+    const isNeon = theme === 'neon';
+    const fogHex = isNeon ? 0x0e0a26 : 0x7fb0d9;
+    const fogDensity = isNeon ? 0.0032 : 0.0026;
+
+    this.scene.background = new THREE.Color(fogHex);
+    this.scene.fog = new THREE.FogExp2(fogHex, fogDensity);
 
     const width = Math.max(container.clientWidth, 1);
     const height = Math.max(container.clientHeight, 1);
@@ -351,10 +372,10 @@ export class SceneManager {
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.06;
+    this.renderer.toneMappingExposure = isNeon ? 1.02 : 1.06;
     container.appendChild(this.renderer.domElement);
 
-    // Post-processing composer: RenderPass -> selective UnrealBloomPass -> OutputPass (ACES + sRGB)
+    // Post-processing composer (reusing existing passes only)
     this.composer = new EffectComposer(this.renderer);
     this.composer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.composer.setSize(width, height);
@@ -368,9 +389,9 @@ export class SceneManager {
 
     this.bloomPass = new UnrealBloomPass(
       new THREE.Vector2(width, height),
-      0.36, // selective crisp glow strength
-      0.32, // tight radius
-      1.25, // high threshold keeps sky and sunlit terrain unwashed
+      isNeon ? 0.6 : 0.36,
+      isNeon ? 0.45 : 0.32,
+      isNeon ? 0.72 : 1.25,
     );
     this.composer.addPass(this.bloomPass);
 
@@ -379,29 +400,31 @@ export class SceneManager {
 
     this.composer.addPass(new OutputPass());
 
-    // Daylight sky dome + sun light shafts
-    this.skyDome = createSkyDome(this.sunDir);
+    // Sky dome + atmospheric light shafts
+    this.skyDome = createSkyDome(this.sunDir, theme);
     this.scene.add(this.skyDome);
 
-    const shafts = createLightShafts(this.sunDir);
+    const shafts = createLightShafts(this.sunDir, theme);
     this.lightShaftsGroup = shafts.group;
     this.lightShaftsMat = shafts.material;
     this.scene.add(this.lightShaftsGroup);
 
     // Strictly visual shallow water basin beneath both gap jumps (zero physics colliders)
-    const fogColor = new THREE.Color(0x7fb0d9);
-    const fogDensity = 0.0026;
+    const fogColor = new THREE.Color(fogHex);
     this.waterBasin = new WaterBasin(
       width,
       height,
       this.sunDir,
       fogColor,
       fogDensity,
+      theme,
     );
     this.scene.add(this.waterBasin.group);
 
-    // Balanced daylight lighting tuned for ACES Filmic tone mapping
-    const hemi = new THREE.HemisphereLight(0xd4ecff, 0x4b5640, 0.92);
+    // Lighting: cyan/magenta city bounce + moonlight in neon, warm daylight in day
+    const hemi = isNeon
+      ? new THREE.HemisphereLight(0x28d6ff, 0xff2a9d, 0.72)
+      : new THREE.HemisphereLight(0xd4ecff, 0x4b5640, 0.92);
     this.scene.add(hemi);
 
     // Cascaded Shadow Maps (3 cascades in High mode, single shadow cascade in Low mode)
@@ -412,7 +435,7 @@ export class SceneManager {
       parent: this.scene,
       shadowMapSize: 1024,
       lightDirection: this.sunDir.clone().negate(),
-      lightIntensity: 2.55,
+      lightIntensity: isNeon ? 1.55 : 2.55,
       lightNear: 2,
       lightFar: 240,
       lightMargin: 40,
@@ -421,19 +444,22 @@ export class SceneManager {
     });
     this.csm.fade = true;
     for (const light of this.csm.lights) {
-      light.color.setHex(0xfff1d6);
+      light.color.setHex(isNeon ? 0xb8d4ff : 0xfff1d6);
       light.shadow.normalBias = 0.035;
       light.shadow.radius = 2.0;
     }
 
-    // Lightweight CubeCamera for live bike clearcoat / chrome / exhaust reflections
-    this.cubeRenderTarget = new THREE.WebGLCubeRenderTarget(128, {
-      type: THREE.HalfFloatType,
-      generateMipmaps: true,
-      minFilter: THREE.LinearMipmapLinearFilter,
-      magFilter: THREE.LinearFilter,
-    });
-    this.cubeCamera = new THREE.CubeCamera(0.4, 560, this.cubeRenderTarget);
+    // Double-buffered CubeCamera render targets for live reflections without WebGL feedback loops
+    // (wet road materials remain visible during CubeCamera capture, so writing to a separate target avoids NaN/black roads).
+    const makeCubeRT = (): THREE.WebGLCubeRenderTarget =>
+      new THREE.WebGLCubeRenderTarget(128, {
+        type: THREE.UnsignedByteType,
+        generateMipmaps: true,
+        minFilter: THREE.LinearMipmapLinearFilter,
+        magFilter: THREE.LinearFilter,
+      });
+    this.cubeRenderTargets = [makeCubeRT(), makeCubeRT()];
+    this.cubeCamera = new THREE.CubeCamera(0.4, 560, this.cubeRenderTargets[0]);
     this.scene.add(this.cubeCamera);
 
     // Soft grounded contact-AO decal under the chassis
@@ -452,22 +478,30 @@ export class SceneManager {
       this.csm.setupMaterial(mat);
     };
 
-    this.particles = new ParticlePool(this.sunDir);
-    this.bikeMesh = new BikeMesh(this.textures, this.sunDir, setupShadowMaterial);
+    this.particles = new ParticlePool(this.sunDir, theme);
+    this.bikeMesh = new BikeMesh(this.textures, this.sunDir, setupShadowMaterial, theme);
+    this.ghostBike = new GhostBike(theme);
     this.buildTerrain(terrain, setupShadowMaterial);
     this.roadsideProps = new RoadsideProps(
       terrain,
       this.textures,
       this.sunDir,
       setupShadowMaterial,
+      theme,
     );
     this.scene.add(this.roadsideProps.group);
     this.scene.add(this.bikeMesh.group);
+    this.scene.add(this.ghostBike.group);
     this.scene.add(this.particles.mesh);
 
-    // Seed initial live reflection environment for the bike's clearcoat paint & chrome
+    // Seed initial live reflection environment for bike & neon wet asphalt (targets start unbound)
     this.updateBikeReflection(new THREE.Vector3(0, 1.5, 0), true);
-    this.bikeMesh.setEnvironmentMap(this.cubeRenderTarget.texture);
+    const activeEnv = this.cubeRenderTargets[this.cubeTargetIndex].texture;
+    this.bikeMesh.setEnvironmentMap(activeEnv);
+    for (const mat of this.wetRoadMaterials) {
+      mat.envMap = activeEnv;
+      mat.needsUpdate = true;
+    }
 
     window.addEventListener('resize', this.onResize);
   }
@@ -479,14 +513,25 @@ export class SceneManager {
   setQuality(quality: RenderQuality): void {
     this.quality = quality;
     const isHigh = quality === 'high';
+    const isNeon = this.theme === 'neon';
     this.lightShaftsGroup.visible = isHigh;
     this.waterBasin.setHighQuality(isHigh);
     this.heatHazePass.setEnabled(isHigh);
     this.godRaysPass.setEnabled(isHigh);
     this.motionBlurPass.setEnabled(isHigh);
-    this.bikeMesh.setEnvironmentMap(isHigh ? this.cubeRenderTarget.texture : null);
-    // Dial down Low-mode direct light slightly so High & Low daylight brightness match closely
-    this.csm.lights[0].intensity = isHigh ? 2.55 : 2.2;
+    const activeEnv = this.cubeRenderTargets[this.cubeTargetIndex].texture;
+    this.bikeMesh.setEnvironmentMap(isHigh ? activeEnv : null);
+    for (const mat of this.wetRoadMaterials) {
+      mat.envMap = isHigh ? activeEnv : null;
+      mat.needsUpdate = true;
+    }
+    this.csm.lights[0].intensity = isNeon
+      ? isHigh
+        ? 1.55
+        : 1.25
+      : isHigh
+        ? 2.55
+        : 2.2;
     for (let i = 1; i < this.csm.lights.length; i++) {
       this.csm.lights[i].castShadow = isHigh;
     }
@@ -513,8 +558,21 @@ export class SceneManager {
     this.particles.mesh.visible = false;
     this.waterBasin.setReflectorVisible(false);
 
+    const writeIndex = this.cubeTargetIndex === 0 ? 1 : 0;
+    const writeTarget = this.cubeRenderTargets[writeIndex];
+    this.cubeCamera.renderTarget = writeTarget;
     this.cubeCamera.position.set(pos.x, pos.y + 0.5, pos.z);
     this.cubeCamera.update(this.renderer, this.scene);
+
+    // Swap active envMap only after capture completes so wet road never reads & writes the same target
+    this.cubeTargetIndex = writeIndex;
+    if (this.quality === 'high') {
+      const nextEnv = writeTarget.texture;
+      this.bikeMesh.setEnvironmentMap(nextEnv);
+      for (const mat of this.wetRoadMaterials) {
+        mat.envMap = nextEnv;
+      }
+    }
 
     this.waterBasin.setReflectorVisible(prevReflVis);
     this.bikeMesh.group.visible = prevBikeVis;
@@ -537,20 +595,57 @@ export class SceneManager {
     terrain: TerrainData,
     setupShadowMaterial: (mat: THREE.MeshStandardMaterial) => void,
   ): void {
+    const isNeon = this.theme === 'neon';
     const { boxes, meshes, course } = terrain;
 
-    // Subtle selective emissive glow on gap hazard strips so chasm edges pop clearly
+    // Bright unambiguous gap-edge hazard strips
     const hazardMat = new THREE.MeshStandardMaterial({
-      color: 0xfacc15,
-      emissive: new THREE.Color(0xf59e0b),
-      emissiveIntensity: 1.75,
-      roughness: 0.4,
+      color: isNeon ? 0xffc300 : 0xfacc15,
+      emissive: new THREE.Color(isNeon ? 0xff9f00 : 0xf59e0b),
+      emissiveIntensity: isNeon ? 2.25 : 1.75,
+      roughness: 0.35,
       metalness: 0.08,
       normalMap: this.textures.ramp.normalMap,
       normalScale: new THREE.Vector2(0.35, 0.35),
       toneMapped: false,
     });
     setupShadowMaterial(hazardMat);
+    this.ownedMaterials.push(hazardMat);
+
+    // Helper for animated neon chevron strip strictly on solid deck/ramp surfaces
+    const addChevronStrip = (
+      x: number,
+      y: number,
+      zStart: number,
+      zEnd: number,
+      width: number,
+    ): void => {
+      const len = zStart - zEnd;
+      if (len < 3) return;
+      const tex = this.textures.chevronStrip.clone();
+      tex.repeat.set(1, Math.max(1, len / 7.5));
+      tex.needsUpdate = true;
+      this.chevronTextures.push(tex);
+
+      const mat = new THREE.MeshBasicMaterial({
+        map: tex,
+        transparent: true,
+        opacity: 0.78,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        color: new THREE.Color().setRGB(0.85, 1.2, 1.5),
+        toneMapped: false,
+      });
+      this.ownedMaterials.push(mat);
+
+      const geo = new THREE.PlaneGeometry(width, len);
+      geo.rotateX(-Math.PI / 2);
+      this.ownedGeometries.push(geo);
+
+      const strip = new THREE.Mesh(geo, mat);
+      strip.position.set(x, y, (zStart + zEnd) * 0.5);
+      this.scene.add(strip);
+    };
 
     for (const box of boxes) {
       const fullW = box.halfExtents.x * 2;
@@ -558,33 +653,41 @@ export class SceneManager {
       const fullL = box.halfExtents.z * 2;
 
       const geo = new THREE.BoxGeometry(fullW, fullH, fullL);
+      this.ownedGeometries.push(geo);
       const topSet = this.trackCloned(
-        cloneTextureSetWithRepeat(this.textures.turf, fullW / 6, fullL / 6),
+        cloneTextureSetWithRepeat(
+          isNeon ? this.textures.wetAsphalt : this.textures.turf,
+          fullW / 6,
+          fullL / 6,
+        ),
       );
       const sideSet = this.trackCloned(
         cloneTextureSetWithRepeat(this.textures.concreteSide, fullW / 6, Math.max(fullH / 2, 0.5)),
       );
 
       const topMat = new THREE.MeshStandardMaterial({
-        color: 0xffffff,
+        color: isNeon ? 0x8691b8 : 0xffffff,
         map: topSet.map,
         normalMap: topSet.normalMap,
-        normalScale: new THREE.Vector2(0.65, 0.65),
+        normalScale: new THREE.Vector2(isNeon ? 0.32 : 0.65, isNeon ? 0.32 : 0.65),
         roughnessMap: topSet.roughnessMap,
         roughness: 1.0,
-        metalness: 0.02,
+        metalness: isNeon ? 0.25 : 0.02,
+        envMapIntensity: isNeon ? 1.25 : 0.0,
       });
       const sideMat = new THREE.MeshStandardMaterial({
-        color: 0xffffff,
+        color: isNeon ? 0x3b4166 : 0xffffff,
         map: sideSet.map,
         normalMap: sideSet.normalMap,
         normalScale: new THREE.Vector2(0.75, 0.75),
         roughnessMap: sideSet.roughnessMap,
         roughness: 1.0,
-        metalness: 0.04,
+        metalness: isNeon ? 0.2 : 0.04,
       });
       setupShadowMaterial(topMat);
       setupShadowMaterial(sideMat);
+      this.ownedMaterials.push(topMat, sideMat);
+      if (isNeon) this.wetRoadMaterials.push(topMat);
 
       const deckMesh = new THREE.Mesh(geo, [
         sideMat,
@@ -603,26 +706,36 @@ export class SceneManager {
         const topY = box.center.y + box.halfExtents.y;
         const laneW = Math.min(12, fullW - 4);
         const laneGeo = buildDirtLaneGeometry(laneW, fullL);
+        this.ownedGeometries.push(laneGeo);
         const laneSet = this.trackCloned(
-          cloneTextureSetWithRepeat(this.textures.dirt, laneW / 6, fullL / 6),
+          cloneTextureSetWithRepeat(
+            isNeon ? this.textures.wetAsphalt : this.textures.dirt,
+            laneW / 6,
+            fullL / 6,
+          ),
         );
         const laneMat = new THREE.MeshStandardMaterial({
           color: 0xffffff,
           map: laneSet.map,
           normalMap: laneSet.normalMap,
-          normalScale: new THREE.Vector2(0.9, 0.9),
+          normalScale: new THREE.Vector2(isNeon ? 0.38 : 0.9, isNeon ? 0.38 : 0.9),
           roughnessMap: laneSet.roughnessMap,
           roughness: 1.0,
-          metalness: 0.0,
+          metalness: isNeon ? 0.42 : 0.0,
+          envMapIntensity: isNeon ? 1.75 : 0.0,
           vertexColors: true,
         });
         setupShadowMaterial(laneMat);
+        this.ownedMaterials.push(laneMat);
+        if (isNeon) this.wetRoadMaterials.push(laneMat);
+
         const lane = new THREE.Mesh(laneGeo, laneMat);
         lane.position.set(box.center.x, topY + 0.015, box.center.z);
         lane.receiveShadow = true;
         this.scene.add(lane);
 
         const stripGeo = new THREE.BoxGeometry(fullW, 0.08, 0.65);
+        this.ownedGeometries.push(stripGeo);
         if (box.edgeMarkerFront) {
           const frontZ = box.center.z + box.halfExtents.z - 0.325;
           const strip = new THREE.Mesh(stripGeo, hazardMat);
@@ -637,29 +750,69 @@ export class SceneManager {
           strip.receiveShadow = true;
           this.scene.add(strip);
         }
+
+        // Neon chevrons ONLY on solid deck spans, explicitly stopped before every gap edge!
+        if (isNeon) {
+          const deckStart = box.center.z + box.halfExtents.z;
+          const deckEnd = box.center.z - box.halfExtents.z;
+          const safeStart = box.edgeMarkerFront ? deckStart - 2.2 : deckStart - 1.5;
+          const safeEnd = box.edgeMarkerBack ? deckEnd + 2.4 : deckEnd + 1.5;
+          addChevronStrip(0, topY + 0.03, safeStart, safeEnd, 2.7);
+        }
       }
     }
 
     for (const meshData of meshes) {
       const geo = buildRenderTerrainGeometry(meshData);
+      this.ownedGeometries.push(geo);
       const isWhoops = meshData.name.includes('whoops');
-      const texSet = isWhoops ? this.textures.dirt : this.textures.ramp;
+      const isRamp = meshData.name.includes('ramp');
+      const texSet = isNeon
+        ? this.textures.wetAsphalt
+        : isWhoops
+          ? this.textures.dirt
+          : this.textures.ramp;
 
       const mat = new THREE.MeshStandardMaterial({
-        color: isWhoops ? 0xf2e2cf : meshData.color,
+        color: isNeon
+          ? isWhoops
+            ? 0xb4b8d8
+            : isRamp
+              ? 0xff5e9a
+              : 0x3b82f6
+          : isWhoops
+            ? 0xf2e2cf
+            : meshData.color,
         map: texSet.map,
         normalMap: texSet.normalMap,
         normalScale: isWhoops ? new THREE.Vector2(0.85, 0.85) : new THREE.Vector2(0.75, 0.75),
         roughnessMap: texSet.roughnessMap,
         roughness: 1.0,
-        metalness: isWhoops ? 0.0 : 0.06,
+        metalness: isNeon ? 0.35 : isWhoops ? 0.0 : 0.06,
+        envMapIntensity: isNeon ? 1.35 : 0.0,
         vertexColors: true,
       });
       setupShadowMaterial(mat);
+      this.ownedMaterials.push(mat);
+      if (isNeon) this.wetRoadMaterials.push(mat);
+
       const mesh = new THREE.Mesh(geo, mat);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
       this.scene.add(mesh);
+    }
+
+    // Add glowing ramp-lip edge bars on takeoff ramps in neon mode so jump launches read unmistakably
+    if (isNeon) {
+      for (const seg of course.segments) {
+        if (seg.kind !== 'ramp') continue;
+        const lipZ = seg.zStart - seg.length;
+        const lipGeo = new THREE.BoxGeometry(seg.width, 0.14, 0.55);
+        this.ownedGeometries.push(lipGeo);
+        const lipBar = new THREE.Mesh(lipGeo, hazardMat);
+        lipBar.position.set(0, seg.endY + 0.06, lipZ + 0.25);
+        this.scene.add(lipBar);
+      }
     }
 
     // Build checkpoint arches with Fresnel rim + selective emissive bloom
@@ -709,19 +862,20 @@ export class SceneManager {
     if (checkpointIndex === this.lastCheckpointIndex) return;
     this.lastCheckpointIndex = checkpointIndex;
 
+    const isNeon = this.theme === 'neon';
     for (const arch of this.checkpointArches) {
       if (arch.id <= checkpointIndex) {
-        arch.material.color.setHex(0x16a34a);
-        arch.material.emissive.setHex(0x22c55e);
-        arch.material.emissiveIntensity = 1.65;
+        arch.material.color.setHex(isNeon ? 0x059669 : 0x16a34a);
+        arch.material.emissive.setHex(isNeon ? 0x00ffaa : 0x22c55e);
+        arch.material.emissiveIntensity = isNeon ? 1.15 : 1.65;
       } else if (arch.id === checkpointIndex + 1) {
-        arch.material.color.setHex(0xc2410c);
-        arch.material.emissive.setHex(0xf97316);
-        arch.material.emissiveIntensity = 1.65;
+        arch.material.color.setHex(isNeon ? 0x0284c7 : 0xc2410c);
+        arch.material.emissive.setHex(isNeon ? 0x00f0ff : 0xf97316);
+        arch.material.emissiveIntensity = isNeon ? 1.3 : 1.65;
       } else {
-        arch.material.color.setHex(0x94a3b8);
-        arch.material.emissive.setHex(0x64748b);
-        arch.material.emissiveIntensity = 0.2;
+        arch.material.color.setHex(isNeon ? 0x334155 : 0x94a3b8);
+        arch.material.emissive.setHex(isNeon ? 0x4f46e5 : 0x64748b);
+        arch.material.emissiveIntensity = isNeon ? 0.45 : 0.2;
       }
     }
   }
@@ -793,11 +947,19 @@ export class SceneManager {
     bikeState: BikeState,
     checkpointState: CheckpointState,
     frameDt: number,
+    throttle = 0,
+    ghostPose: InterpolatedGhostPose | null = null,
   ): void {
     this.elapsed += frameDt;
     this.lightShaftsMat.uniforms.uTime.value = this.elapsed;
+    // Animate forward-scrolling neon chevron strips along solid decks
+    for (const tex of this.chevronTextures) {
+      tex.offset.y -= frameDt * 0.85;
+    }
 
-    this.bikeMesh.update(interpPos, interpQuat, bikeState);
+    const isHigh = this.quality === 'high';
+    this.bikeMesh.update(interpPos, interpQuat, bikeState, throttle, this.elapsed, isHigh);
+    this.ghostBike.update(ghostPose);
     this.particles.update(frameDt);
     this.updateContactAO(bikeState);
     this.updateCheckpointVisuals(checkpointState.index);
@@ -840,7 +1002,6 @@ export class SceneManager {
     this.skyDome.position.copy(this.cameraPos);
     this.csm.update();
 
-    const isHigh = this.quality === 'high';
     this.waterBasin.update(this.elapsed, frameDt, this.renderer, interpPos, isHigh);
 
     if (isHigh) {
@@ -905,8 +1066,14 @@ export class SceneManager {
     this.motionBlurPass.dispose();
     this.waterBasin.dispose();
     this.roadsideProps.dispose();
+    this.bikeMesh.dispose();
+    this.ghostBike.dispose();
     this.csm.dispose();
-    this.cubeRenderTarget.dispose();
+    this.cubeRenderTargets[0].dispose();
+    this.cubeRenderTargets[1].dispose();
+    for (const tex of this.chevronTextures) tex.dispose();
+    for (const mat of this.ownedMaterials) mat.dispose();
+    for (const geo of this.ownedGeometries) geo.dispose();
     for (const tex of this.clonedTextures) tex.dispose();
     this.textures.dispose();
     this.particles.dispose();

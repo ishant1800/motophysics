@@ -149,6 +149,10 @@ export class ProceduralTextureLibrary {
   readonly leafCard: PBRTextureSet;
   readonly flakeNormal: THREE.CanvasTexture;
   readonly contactAO: THREE.CanvasTexture;
+  // Neon City theme procedural textures (disposed cleanly with library)
+  readonly wetAsphalt: PBRTextureSet;
+  readonly buildingWindows: { map: THREE.CanvasTexture; emissiveMap: THREE.CanvasTexture };
+  readonly chevronStrip: THREE.CanvasTexture;
 
   constructor() {
     this.turf = this.createTurfPBR(256);
@@ -162,6 +166,9 @@ export class ProceduralTextureLibrary {
     this.leafCard = this.createLeafCardPBR(256);
     this.flakeNormal = this.createMetallicFlakeNormalMap(256);
     this.contactAO = this.createContactAOTexture(128);
+    this.wetAsphalt = this.createWetAsphaltPBR(256);
+    this.buildingWindows = this.createBuildingWindowsTexture(256);
+    this.chevronStrip = this.createChevronStripTexture(256);
   }
 
   private createTurfPBR(size: number): PBRTextureSet {
@@ -623,6 +630,192 @@ export class ProceduralTextureLibrary {
     return makeCanvasTexture(canvas, false, 4, 4);
   }
 
+  /** Seamless rain-slicked dark asphalt with low-roughness puddle noise patches. */
+  private createWetAsphaltPBR(size: number): PBRTextureSet {
+    const albedo = document.createElement('canvas');
+    albedo.width = size;
+    albedo.height = size;
+    const ctx = albedo.getContext('2d')!;
+    const img = ctx.createImageData(size, size);
+    const heights = new Float32Array(size * size);
+    const rough = new Float32Array(size * size);
+
+    for (let y = 0; y < size; y++) {
+      const v = y / size;
+      for (let x = 0; x < size; x++) {
+        const u = x / size;
+        const puddleField = fbmPeriodic(u, v, 3, 4, 701);
+        const grain = valueNoisePeriodic(u * 80, v * 80, 80, 727);
+        const macro = fbmPeriodic(u, v, 6, 3, 751);
+
+        // Smooth puddle mask: low roughness (0.04..0.12) inside puddles for sharp envMap reflections
+        const puddle = Math.max(0, Math.min(1, (puddleField - 0.44) / 0.14));
+        const i = y * size + x;
+        heights[i] = (macro * 0.45 + grain * 0.55) * (1.0 - puddle * 0.92);
+        rough[i] = (0.48 + macro * 0.2) * (1 - puddle) + (0.05 + grain * 0.04) * puddle;
+
+        const baseR = 11 + grain * 9 + macro * 5;
+        const baseG = 13 + grain * 9 + macro * 6;
+        const baseB = 24 + grain * 12 + macro * 10;
+        const wetDarken = 1.0 - puddle * 0.42;
+
+        const idx = i * 4;
+        img.data[idx] = clampByte(baseR * wetDarken);
+        img.data[idx + 1] = clampByte(baseG * wetDarken);
+        img.data[idx + 2] = clampByte(baseB * wetDarken + puddle * 6);
+        img.data[idx + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+
+    return {
+      map: makeCanvasTexture(albedo, true),
+      normalMap: makeCanvasTexture(heightToNormalCanvas(heights, size, 3.8), false),
+      roughnessMap: makeCanvasTexture(createRoughnessCanvas(rough, size), false),
+    };
+  }
+
+  /** Procedural skyscraper facade window grid with glowing cyan/magenta/amber office lights. */
+  private createBuildingWindowsTexture(size: number): {
+    map: THREE.CanvasTexture;
+    emissiveMap: THREE.CanvasTexture;
+  } {
+    const albedo = document.createElement('canvas');
+    albedo.width = size;
+    albedo.height = size;
+    const ctx = albedo.getContext('2d')!;
+    ctx.fillStyle = '#090b1a';
+    ctx.fillRect(0, 0, size, size);
+
+    const emissive = document.createElement('canvas');
+    emissive.width = size;
+    emissive.height = size;
+    const ectx = emissive.getContext('2d')!;
+    ectx.fillStyle = '#000000';
+    ectx.fillRect(0, 0, size, size);
+
+    const cols = 12;
+    const rows = 24;
+    const cellW = size / cols;
+    const cellH = size / rows;
+    const palette = ['#00e5ff', '#ff2a9d', '#818cf8', '#fbbf24', '#38bdf8'];
+
+    for (let r = 0; r < rows; r++) {
+      const floorLitBias = hashPeriodic(r, 3, 64, 811);
+      for (let c = 0; c < cols; c++) {
+        const x = c * cellW + 3;
+        const y = r * cellH + 2.5;
+        const w = cellW - 6;
+        const h = cellH - 5;
+
+        ctx.fillStyle = '#0c1022';
+        ctx.fillRect(x, y, w, h);
+
+        const chance = hashPeriodic(c, r, 64, 829);
+        if (chance > 0.72 - floorLitBias * 0.14) {
+          const colorIdx = Math.floor(hashPeriodic(c, r, 64, 853) * palette.length) % palette.length;
+          const color = palette[colorIdx];
+          ectx.fillStyle = color;
+          ectx.fillRect(x, y, w, h);
+          ctx.fillStyle = color;
+          ctx.fillRect(x, y, w, h);
+        }
+      }
+    }
+
+    return {
+      map: makeCanvasTexture(albedo, true, 1, 2),
+      emissiveMap: makeCanvasTexture(emissive, true, 1, 2),
+    };
+  }
+
+  /** Animated neon directional chevron strip pointing forward (-Z in UV space). */
+  private createChevronStripTexture(size: number): THREE.CanvasTexture {
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d')!;
+    ctx.clearRect(0, 0, size, size);
+
+    const drawChevron = (cy: number, stroke: string, width: number, alpha: number): void => {
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = width;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(size * 0.14, cy + size * 0.18);
+      ctx.lineTo(size * 0.5, cy - size * 0.12);
+      ctx.lineTo(size * 0.86, cy + size * 0.18);
+      ctx.stroke();
+      ctx.restore();
+    };
+
+    for (const cy of [size * 0.28, size * 0.78]) {
+      drawChevron(cy, '#00f0ff', 22, 0.35);
+      drawChevron(cy, '#00f0ff', 10, 0.95);
+      drawChevron(cy, '#e0fbff', 4, 1.0);
+    }
+
+    const tex = makeCanvasTexture(canvas, true, 1, 1);
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  /** Generates a crisp original neon billboard canvas texture (zero external downloads). */
+  createBillboardTexture(
+    title: string,
+    subtitle: string,
+    accentHex: string,
+  ): THREE.CanvasTexture {
+    const width = 512;
+    const height = 224;
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d')!;
+
+    // Dark obsidian glass panel
+    const bg = ctx.createLinearGradient(0, 0, width, height);
+    bg.addColorStop(0, '#090b1d');
+    bg.addColorStop(1, '#160d2e');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, width, height);
+
+    // Subtle scanlines
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.03)';
+    for (let y = 0; y < height; y += 6) {
+      ctx.fillRect(0, y, width, 2);
+    }
+
+    // Glowing neon border frame
+    ctx.strokeStyle = accentHex;
+    ctx.lineWidth = 10;
+    ctx.shadowColor = accentHex;
+    ctx.shadowBlur = 18;
+    ctx.strokeRect(14, 14, width - 28, height - 28);
+
+    // Crisp title
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '800 58px ui-sans-serif, system-ui, "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(title, width / 2, height * 0.44);
+
+    // Subtitle
+    ctx.shadowBlur = 10;
+    ctx.fillStyle = accentHex;
+    ctx.font = '700 22px ui-monospace, Menlo, monospace';
+    ctx.fillText(subtitle, width / 2, height * 0.72);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 4;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
   private createContactAOTexture(size: number): THREE.CanvasTexture {
     const canvas = document.createElement('canvas');
     canvas.width = size;
@@ -654,12 +847,16 @@ export class ProceduralTextureLibrary {
       this.rock,
       this.bark,
       this.leafCard,
+      this.wetAsphalt,
     ];
     for (const set of sets) {
       set.map.dispose();
       set.normalMap.dispose();
       set.roughnessMap.dispose();
     }
+    this.buildingWindows.map.dispose();
+    this.buildingWindows.emissiveMap.dispose();
+    this.chevronStrip.dispose();
     this.flakeNormal.dispose();
     this.contactAO.dispose();
   }

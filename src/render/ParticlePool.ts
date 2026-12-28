@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { SceneTheme } from './Theme.ts';
 
 const SMOKE_POOL_SIZE = 160;
 const SPARK_POOL_SIZE = 96;
@@ -6,6 +7,11 @@ const SPARK_POOL_SIZE = 96;
 // HDR spark colors (> 1.0) so UnrealBloomPass selectively blooms sparks
 const SPARK_COLOR_A = new THREE.Color().setRGB(2.6, 1.55, 0.35);
 const SPARK_COLOR_B = new THREE.Color().setRGB(2.9, 0.72, 0.16);
+const NEON_SPARK_COLORS = [
+  new THREE.Color().setRGB(0.25, 2.5, 3.1), // electric cyan
+  new THREE.Color().setRGB(3.0, 0.35, 2.1), // hot magenta
+  new THREE.Color().setRGB(2.9, 1.05, 0.2), // neon orange
+];
 
 /** Generates a soft layered-noise volumetric smoke puff sprite texture (zero external assets). */
 function createSmokeSpriteTexture(size: number): THREE.CanvasTexture {
@@ -97,6 +103,7 @@ export class ParticlePool {
   private sparkCursor = 0;
   private sparkDirtyColor = false;
   private sparkHasActive = false;
+  private readonly isNeon: boolean;
 
   private readonly dummyMatrix = new THREE.Matrix4();
   private readonly dummyPos = new THREE.Vector3();
@@ -104,7 +111,8 @@ export class ParticlePool {
   private readonly dummyScale = new THREE.Vector3();
   private readonly zeroMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
 
-  constructor(sunDir?: THREE.Vector3) {
+  constructor(sunDir?: THREE.Vector3, theme: SceneTheme = 'day') {
+    this.isNeon = theme === 'neon';
     const resolvedSun = (sunDir ?? new THREE.Vector3(28, 42, 24)).clone().normalize();
 
     // 1. Billboards sunlit volumetric smoke/dust sprites
@@ -122,8 +130,8 @@ export class ParticlePool {
       depthWrite: false,
       uniforms: {
         tSmoke: { value: this.smokeTex },
-        uSunColor: { value: new THREE.Color(0xdcc29e) },
-        uShadowColor: { value: new THREE.Color(0x826c56) },
+        uSunColor: { value: new THREE.Color(this.isNeon ? 0x3b4d78 : 0xdcc29e) },
+        uShadowColor: { value: new THREE.Color(this.isNeon ? 0x161b30 : 0x826c56) },
         uSunDir: { value: resolvedSun },
       },
       vertexShader: /* glsl */ `
@@ -272,7 +280,12 @@ export class ParticlePool {
       this.pVelY[idx] = 2.2 + Math.random() * 4.5;
       this.pVelZ[idx] = Math.sin(angle) * speed;
 
-      this.sparkMesh.setColorAt(idx, Math.random() < 0.5 ? SPARK_COLOR_A : SPARK_COLOR_B);
+      const color = this.isNeon
+        ? NEON_SPARK_COLORS[Math.floor(Math.random() * NEON_SPARK_COLORS.length)]
+        : Math.random() < 0.5
+          ? SPARK_COLOR_A
+          : SPARK_COLOR_B;
+      this.sparkMesh.setColorAt(idx, color);
       this.sparkDirtyColor = true;
       this.sparkHasActive = true;
     }

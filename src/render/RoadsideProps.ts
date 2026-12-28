@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { TerrainData } from '../physics/TerrainBuilder.ts';
 import type { ProceduralTextureLibrary } from './ProceduralTextures.ts';
+import type { SceneTheme } from './Theme.ts';
 
 function pseudoRand(seed: number): number {
   const x = Math.sin(seed * 127.1 + 311.7) * 43758.5453123;
@@ -26,10 +27,6 @@ export function chainOnBeforeCompile(
     `${prevKey ? prevKey() : ''}|${cacheKeySuffix}`;
 }
 
-/**
- * Injects warm back-lighting / wrap-scattering leaf translucency on foliage cards
- * so sunlight glows naturally through leaves when viewed against the sun.
- */
 function applyLeafTranslucency(
   material: THREE.MeshStandardMaterial,
   sunDir: THREE.Vector3,
@@ -61,7 +58,6 @@ function applyLeafTranslucency(
   );
 }
 
-/** Creates a displaced boulder geometry with multi-octave noise & base vertex AO. */
 function createBoulderGeometry(seed: number, radius: number): THREE.BufferGeometry {
   const geo = new THREE.IcosahedronGeometry(radius, 2);
   const pos = geo.attributes.position;
@@ -90,7 +86,7 @@ function createBoulderGeometry(seed: number, radius: number): THREE.BufferGeomet
 
 function buildInstancedMesh(
   geo: THREE.BufferGeometry,
-  mat: THREE.MeshStandardMaterial,
+  mat: THREE.Material,
   matrices: THREE.Matrix4[],
   castShadow = true,
   receiveShadow = true,
@@ -105,22 +101,239 @@ function buildInstancedMesh(
   return mesh;
 }
 
+const NEON_BILLBOARDS = [
+  { z: -38, x: -16.5, y: 12.5, rotY: 0.28, title: 'MOTOPHYSICS', sub: 'ZERO LIMITS', accent: '#00f0ff' },
+  { z: -84, x: 16.5, y: 13.0, rotY: -0.28, title: 'APEX LAB', sub: 'SUSPENSION DYNAMICS', accent: '#ff2a9d' },
+  { z: -140, x: -17.5, y: 14.0, rotY: 0.25, title: 'OVERDRIVE', sub: 'FULL THROTTLE', accent: '#ffd166' },
+  { z: -182, x: 17.5, y: 14.0, rotY: -0.25, title: 'RAMP 02', sub: 'CLEAR THE GAP', accent: '#00f0ff' },
+  { z: -268, x: -20.5, y: 18.5, rotY: 0.22, title: 'FULL SEND', sub: 'MEGA LAUNCH', accent: '#ff2a9d' },
+] as const;
+
 /**
  * Self-contained roadside environment props rendered via InstancedMesh batches
- * (only 5 draw calls per pass instead of ~250!) strictly along the outer deck margins.
+ * strictly outside physics colliders. Supports both `day` and `neon` themes.
  */
 export class RoadsideProps {
   readonly group = new THREE.Group();
-  readonly materials: THREE.MeshStandardMaterial[] = [];
+  readonly materials: THREE.Material[] = [];
 
   private readonly geometries: THREE.BufferGeometry[] = [];
+  private readonly ownedTextures: THREE.Texture[] = [];
 
   constructor(
     terrain: TerrainData,
     textures: ProceduralTextureLibrary,
     sunDir: THREE.Vector3,
     setupShadowMaterial: (mat: THREE.MeshStandardMaterial) => void,
+    theme: SceneTheme = 'day',
   ) {
+    if (theme === 'neon') {
+      this.buildNeonCity(terrain, textures, setupShadowMaterial);
+    } else {
+      this.buildDayProps(terrain, textures, sunDir, setupShadowMaterial);
+    }
+  }
+
+  private buildNeonCity(
+    terrain: TerrainData,
+    textures: ProceduralTextureLibrary,
+    setupShadowMaterial: (mat: THREE.MeshStandardMaterial) => void,
+  ): void {
+    // 1. Batched cyberpunk skyscraper skyline flanking the entire track
+    const towerGeo = new THREE.BoxGeometry(1, 1, 1);
+    const roofTrimGeo = new THREE.BoxGeometry(1.03, 1.0, 1.03);
+    this.geometries.push(towerGeo, roofTrimGeo);
+
+    const towerMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: textures.buildingWindows.map,
+      emissive: new THREE.Color(0xffffff),
+      emissiveMap: textures.buildingWindows.emissiveMap,
+      emissiveIntensity: 0.62,
+      roughness: 0.35,
+      metalness: 0.65,
+    });
+    const roofCyanMat = new THREE.MeshStandardMaterial({
+      color: 0x00f0ff,
+      emissive: new THREE.Color(0x00f0ff),
+      emissiveIntensity: 2.1,
+      roughness: 0.25,
+      toneMapped: false,
+    });
+    const roofMagMat = new THREE.MeshStandardMaterial({
+      color: 0xff2a9d,
+      emissive: new THREE.Color(0xff2a9d),
+      emissiveIntensity: 2.0,
+      roughness: 0.25,
+      toneMapped: false,
+    });
+    this.materials.push(towerMat, roofCyanMat, roofMagMat);
+
+    const towerMatrices: THREE.Matrix4[] = [];
+    const cyanRoofMatrices: THREE.Matrix4[] = [];
+    const magRoofMatrices: THREE.Matrix4[] = [];
+    const dummy = new THREE.Object3D();
+
+    let seed = 42;
+    for (let z = 30; z >= -385; z -= 26) {
+      for (const side of [-1, 1]) {
+        const layers = 2;
+        for (let layer = 0; layer < layers; layer++) {
+          const dist = (layer === 0 ? 44 : 74) + pseudoRand(seed++) * 20;
+          const w = 13 + pseudoRand(seed++) * 14;
+          const d = 13 + pseudoRand(seed++) * 14;
+          const h = (layer === 0 ? 32 : 52) + pseudoRand(seed++) * 48;
+          const x = side * dist;
+          const zOff = (pseudoRand(seed++) - 0.5) * 14;
+          const baseY = -12;
+
+          dummy.position.set(x, baseY + h * 0.5, z + zOff);
+          dummy.rotation.set(0, 0, 0);
+          dummy.scale.set(w, h, d);
+          dummy.updateMatrix();
+          towerMatrices.push(dummy.matrix.clone());
+
+          dummy.position.set(x, baseY + h + 0.45, z + zOff);
+          dummy.scale.set(w, 0.9, d);
+          dummy.updateMatrix();
+          if ((Math.round(seed) + layer) % 2 === 0) {
+            cyanRoofMatrices.push(dummy.matrix.clone());
+          } else {
+            magRoofMatrices.push(dummy.matrix.clone());
+          }
+        }
+      }
+    }
+
+    if (towerMatrices.length > 0) {
+      this.group.add(buildInstancedMesh(towerGeo, towerMat, towerMatrices, false, false));
+    }
+    if (cyanRoofMatrices.length > 0) {
+      this.group.add(buildInstancedMesh(roofTrimGeo, roofCyanMat, cyanRoofMatrices, false, false));
+    }
+    if (magRoofMatrices.length > 0) {
+      this.group.add(buildInstancedMesh(roofTrimGeo, roofMagMat, magRoofMatrices, false, false));
+    }
+
+    // 2. Sleek neon guardrails & light tubes along every solid deck shoulder
+    const postGeo = new THREE.BoxGeometry(0.18, 1.05, 0.18);
+    const tubeGeo = new THREE.BoxGeometry(0.16, 0.18, 6.4);
+    this.geometries.push(postGeo, tubeGeo);
+
+    const postMat = new THREE.MeshStandardMaterial({
+      color: 0x1e2438,
+      roughness: 0.4,
+      metalness: 0.8,
+    });
+    setupShadowMaterial(postMat);
+    const cyanRailMat = new THREE.MeshStandardMaterial({
+      color: 0x00f0ff,
+      emissive: new THREE.Color(0x00f0ff),
+      emissiveIntensity: 2.2,
+      roughness: 0.2,
+      toneMapped: false,
+    });
+    const magRailMat = new THREE.MeshStandardMaterial({
+      color: 0xff2a9d,
+      emissive: new THREE.Color(0xff2a9d),
+      emissiveIntensity: 2.1,
+      roughness: 0.2,
+      toneMapped: false,
+    });
+    this.materials.push(postMat, cyanRailMat, magRailMat);
+
+    const postMatrices: THREE.Matrix4[] = [];
+    const cyanRailMatrices: THREE.Matrix4[] = [];
+    const magRailMatrices: THREE.Matrix4[] = [];
+
+    for (const box of terrain.boxes) {
+      if (!box.isDeck) continue;
+      const topY = box.center.y + box.halfExtents.y;
+      const halfW = box.halfExtents.x;
+      const zMax = box.center.z + box.halfExtents.z;
+      const zMin = box.center.z - box.halfExtents.z;
+
+      let railIdx = 0;
+      for (let z = zMax - 4; z >= zMin + 4; z -= 7) {
+        for (const side of [-1, 1]) {
+          const x = side * (halfW - 0.55);
+          dummy.position.set(x, topY + 0.52, z);
+          dummy.rotation.set(0, 0, 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          postMatrices.push(dummy.matrix.clone());
+
+          if (z - 7 >= zMin + 4) {
+            dummy.position.set(x, topY + 0.82, z - 3.5);
+            dummy.updateMatrix();
+            if (railIdx % 2 === 0) {
+              cyanRailMatrices.push(dummy.matrix.clone());
+            } else {
+              magRailMatrices.push(dummy.matrix.clone());
+            }
+          }
+        }
+        railIdx += 1;
+      }
+    }
+
+    if (postMatrices.length > 0) {
+      this.group.add(buildInstancedMesh(postGeo, postMat, postMatrices, true, true));
+    }
+    if (cyanRailMatrices.length > 0) {
+      this.group.add(buildInstancedMesh(tubeGeo, cyanRailMat, cyanRailMatrices, false, false));
+    }
+    if (magRailMatrices.length > 0) {
+      this.group.add(buildInstancedMesh(tubeGeo, magRailMat, magRailMatrices, false, false));
+    }
+
+    // 3. Elevated original-text glowing neon billboards flanking the track
+    const boardGeo = new THREE.PlaneGeometry(11.5, 5.0);
+    const frameGeo = new THREE.BoxGeometry(12.0, 5.5, 0.35);
+    const poleGeo = new THREE.CylinderGeometry(0.24, 0.32, 16, 8);
+    this.geometries.push(boardGeo, frameGeo, poleGeo);
+
+    const frameMat = new THREE.MeshStandardMaterial({
+      color: 0x111528,
+      roughness: 0.45,
+      metalness: 0.78,
+    });
+    this.materials.push(frameMat);
+
+    for (const spec of NEON_BILLBOARDS) {
+      const tex = textures.createBillboardTexture(spec.title, spec.sub, spec.accent);
+      this.ownedTextures.push(tex);
+      const boardMat = new THREE.MeshBasicMaterial({
+        map: tex,
+        toneMapped: false,
+      });
+      this.materials.push(boardMat);
+
+      const holder = new THREE.Group();
+      holder.position.set(spec.x, spec.y, spec.z);
+      holder.rotation.y = spec.rotY;
+
+      const backing = new THREE.Mesh(frameGeo, frameMat);
+      backing.position.z = -0.2;
+      holder.add(backing);
+
+      const front = new THREE.Mesh(boardGeo, boardMat);
+      holder.add(front);
+
+      const pole = new THREE.Mesh(poleGeo, frameMat);
+      pole.position.set(0, -spec.y + 4.5, -0.55);
+      holder.add(pole);
+
+      this.group.add(holder);
+    }
+  }
+
+  private buildDayProps(
+    terrain: TerrainData,
+    textures: ProceduralTextureLibrary,
+    sunDir: THREE.Vector3,
+    setupShadowMaterial: (mat: THREE.MeshStandardMaterial) => void,
+  ): void {
     const rockMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       map: textures.rock.map,
@@ -166,7 +379,6 @@ export class RoadsideProps {
       normalScale: new THREE.Vector2(0.3, 0.3),
     });
 
-    // Register with CSM first, then chain leaf translucency onto leafMat
     setupShadowMaterial(rockMat);
     setupShadowMaterial(barkMat);
     setupShadowMaterial(leafMat);
@@ -291,10 +503,6 @@ export class RoadsideProps {
     }
   }
 
-  /**
-   * Optional hook for loading local CC0 `.glb` scans dropped into `public/assets/`.
-   * Not called while no local `.glb` files exist so startup stays zero-network & offline-ready.
-   */
   async loadOptionalGlbProps(urls: string[]): Promise<void> {
     if (urls.length === 0) return;
     const { GLTFLoader } = await import('three/examples/jsm/loaders/GLTFLoader.js');
@@ -308,5 +516,6 @@ export class RoadsideProps {
   dispose(): void {
     for (const geo of this.geometries) geo.dispose();
     for (const mat of this.materials) mat.dispose();
+    for (const tex of this.ownedTextures) tex.dispose();
   }
 }
