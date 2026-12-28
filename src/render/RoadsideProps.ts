@@ -101,13 +101,57 @@ function buildInstancedMesh(
   return mesh;
 }
 
-const NEON_BILLBOARDS = [
-  { z: -38, x: -16.5, y: 12.5, rotY: 0.28, title: 'MOTOPHYSICS', sub: 'ZERO LIMITS', accent: '#00f0ff' },
-  { z: -84, x: 16.5, y: 13.0, rotY: -0.28, title: 'APEX LAB', sub: 'SUSPENSION DYNAMICS', accent: '#ff2a9d' },
-  { z: -140, x: -17.5, y: 14.0, rotY: 0.25, title: 'OVERDRIVE', sub: 'FULL THROTTLE', accent: '#ffd166' },
-  { z: -182, x: 17.5, y: 14.0, rotY: -0.25, title: 'RAMP 02', sub: 'CLEAR THE GAP', accent: '#00f0ff' },
-  { z: -268, x: -20.5, y: 18.5, rotY: 0.22, title: 'FULL SEND', sub: 'MEGA LAUNCH', accent: '#ff2a9d' },
+const BILLBOARD_COPY = [
+  { title: 'MOTOPHYSICS', sub: 'ZERO LIMITS', accent: '#00f0ff' },
+  { title: 'APEX LAB', sub: 'SUSPENSION DYNAMICS', accent: '#ff2a9d' },
+  { title: 'OVERDRIVE', sub: 'FULL THROTTLE', accent: '#ffd166' },
+  { title: 'RAMP 02', sub: 'CLEAR THE GAP', accent: '#00f0ff' },
+  { title: 'FULL SEND', sub: 'MEGA LAUNCH', accent: '#ff2a9d' },
+  { title: 'SKYBRIDGE', sub: 'AIR CONTROL', accent: '#00f0ff' },
 ] as const;
+
+interface BillboardPlacement {
+  z: number;
+  x: number;
+  y: number;
+  rotY: number;
+  title: string;
+  sub: string;
+  accent: string;
+}
+
+function generateBillboardPlacements(terrain: TerrainData): BillboardPlacement[] {
+  const decks = terrain.boxes.filter((b) => b.isDeck).sort((a, b) => b.center.z - a.center.z);
+  const placements: BillboardPlacement[] = [];
+  let copyIdx = 0;
+  let lastPlacedZ = Infinity;
+
+  for (const box of decks) {
+    const zMax = box.center.z + box.halfExtents.z;
+    const zMin = box.center.z - box.halfExtents.z;
+    const topY = box.center.y + box.halfExtents.y;
+    const halfW = box.halfExtents.x;
+
+    // Place a billboard roughly every 55m along solid deck spans
+    for (let z = zMax - 22; z >= zMin + 18; z -= 56) {
+      if (lastPlacedZ - z < 40) continue;
+      lastPlacedZ = z;
+      const side = copyIdx % 2 === 0 ? -1 : 1;
+      const copy = BILLBOARD_COPY[copyIdx % BILLBOARD_COPY.length];
+      placements.push({
+        z,
+        x: box.center.x + side * (halfW + 4.8),
+        y: topY + 12.5,
+        rotY: side < 0 ? 0.26 : -0.26,
+        title: copy.title,
+        sub: copy.sub,
+        accent: copy.accent,
+      });
+      copyIdx += 1;
+    }
+  }
+  return placements;
+}
 
 /**
  * Self-contained roadside environment props rendered via InstancedMesh batches
@@ -174,16 +218,31 @@ export class RoadsideProps {
     const magRoofMatrices: THREE.Matrix4[] = [];
     const dummy = new THREE.Object3D();
 
+    let minCourseZ = -340;
+    let maxCourseZ = 16;
+    let maxDeckTopY = 0;
+    let centerXSum = 0;
+    let deckCount = 0;
+    for (const box of terrain.boxes) {
+      if (!box.isDeck) continue;
+      maxCourseZ = Math.max(maxCourseZ, box.center.z + box.halfExtents.z);
+      minCourseZ = Math.min(minCourseZ, box.center.z - box.halfExtents.z);
+      maxDeckTopY = Math.max(maxDeckTopY, box.center.y + box.halfExtents.y);
+      centerXSum += box.center.x;
+      deckCount += 1;
+    }
+    const courseCenterX = deckCount > 0 ? centerXSum / deckCount : 0;
+
     let seed = 42;
-    for (let z = 30; z >= -385; z -= 26) {
+    for (let z = maxCourseZ + 14; z >= minCourseZ - 45; z -= 26) {
       for (const side of [-1, 1]) {
         const layers = 2;
         for (let layer = 0; layer < layers; layer++) {
           const dist = (layer === 0 ? 44 : 74) + pseudoRand(seed++) * 20;
           const w = 13 + pseudoRand(seed++) * 14;
           const d = 13 + pseudoRand(seed++) * 14;
-          const h = (layer === 0 ? 32 : 52) + pseudoRand(seed++) * 48;
-          const x = side * dist;
+          const h = (layer === 0 ? 32 : 52) + maxDeckTopY * 0.85 + pseudoRand(seed++) * 48;
+          const x = courseCenterX + side * dist;
           const zOff = (pseudoRand(seed++) - 0.5) * 14;
           const baseY = -12;
 
@@ -256,7 +315,7 @@ export class RoadsideProps {
       let railIdx = 0;
       for (let z = zMax - 4; z >= zMin + 4; z -= 7) {
         for (const side of [-1, 1]) {
-          const x = side * (halfW - 0.55);
+          const x = box.center.x + side * (halfW - 0.55);
           dummy.position.set(x, topY + 0.52, z);
           dummy.rotation.set(0, 0, 0);
           dummy.scale.set(1, 1, 1);
@@ -300,7 +359,8 @@ export class RoadsideProps {
     });
     this.materials.push(frameMat);
 
-    for (const spec of NEON_BILLBOARDS) {
+    const billboards = generateBillboardPlacements(terrain);
+    for (const spec of billboards) {
       const tex = textures.createBillboardTexture(spec.title, spec.sub, spec.accent);
       this.ownedTextures.push(tex);
       const boardMat = new THREE.MeshBasicMaterial({
@@ -321,7 +381,7 @@ export class RoadsideProps {
       holder.add(front);
 
       const pole = new THREE.Mesh(poleGeo, frameMat);
-      pole.position.set(0, -spec.y + 4.5, -0.55);
+      pole.position.set(0, -8.0, -0.55);
       holder.add(pole);
 
       this.group.add(holder);
@@ -441,7 +501,7 @@ export class RoadsideProps {
 
       for (let z = zMax - 6; z >= zMin + 6; z -= 14) {
         for (const side of [-1, 1]) {
-          dummy.position.set(side * (halfW - 0.85), topY + 0.36, z);
+          dummy.position.set(box.center.x + side * (halfW - 0.85), topY + 0.36, z);
           dummy.rotation.set(0, 0, 0);
           dummy.scale.set(1, 1, 1);
           dummy.updateMatrix();
@@ -455,7 +515,7 @@ export class RoadsideProps {
         for (const side of [-1, 1]) {
           const r = pseudoRand(propSeed++);
           const xOffset = halfW - 2.2 - pseudoRand(propSeed++) * 1.1;
-          const x = side * xOffset;
+          const x = box.center.x + side * xOffset;
           const zJitter = (pseudoRand(propSeed++) - 0.5) * 4.5;
 
           if (r < 0.34) {

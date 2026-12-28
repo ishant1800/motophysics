@@ -1,14 +1,71 @@
 import * as THREE from 'three';
 import { Reflector } from 'three/examples/jsm/objects/Reflector.js';
+import type { TerrainData } from '../physics/TerrainBuilder.ts';
 import type { SceneTheme } from './Theme.ts';
 
-const BASIN_WIDTH = 170;
-const BASIN_LENGTH = 190;
-const BASIN_CENTER_X = 0;
-const BASIN_CENTER_Z = -175; // covers both gap jumps (-104..-119 and -222..-244) plus surrounds
-const WATER_SURFACE_Y = -3.4; // strictly below deck bottoms (-2.0) and above fallRespawnY (-6.0)
-const SUBMERGED_BED_Y = -4.9;
+export interface BasinBounds {
+  centerX: number;
+  centerZ: number;
+  width: number;
+  length: number;
+  surfaceY: number;
+  bedY: number;
+}
+
+const DEFAULT_BASIN_BOUNDS: BasinBounds = {
+  centerX: 0,
+  centerZ: -175,
+  width: 170,
+  length: 190,
+  surfaceY: -3.4, // strictly below deck bottoms (-2.0) and above fallRespawnY (-6.0)
+  bedY: -4.9,
+};
 const RIPPLE_SIZE = 256;
+
+function computeBasinBounds(terrain?: TerrainData): BasinBounds {
+  if (!terrain) return DEFAULT_BASIN_BOUNDS;
+  const decks = terrain.boxes.filter((b) => b.isDeck);
+  if (decks.length === 0) return DEFAULT_BASIN_BOUNDS;
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minDeckBottomY = Infinity;
+  for (const box of decks) {
+    minX = Math.min(minX, box.center.x - box.halfExtents.x);
+    maxX = Math.max(maxX, box.center.x + box.halfExtents.x);
+    minDeckBottomY = Math.min(minDeckBottomY, box.center.y - box.halfExtents.y);
+  }
+
+  // Sort decks from +Z (start) toward -Z (finish) to locate every open gap span
+  const sorted = [...decks].sort((a, b) => b.center.z - a.center.z);
+  let gapMinZ = Infinity;
+  let gapMaxZ = -Infinity;
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const curEnd = sorted[i].center.z - sorted[i].halfExtents.z;
+    const nextStart = sorted[i + 1].center.z + sorted[i + 1].halfExtents.z;
+    if (nextStart < curEnd - 0.1) {
+      gapMaxZ = Math.max(gapMaxZ, curEnd);
+      gapMinZ = Math.min(gapMinZ, nextStart);
+    }
+  }
+
+  if (!Number.isFinite(gapMinZ) || !Number.isFinite(gapMaxZ)) {
+    // Fallback if a course has no gaps: cover the course deck span
+    gapMaxZ = sorted[0].center.z + sorted[0].halfExtents.z;
+    gapMinZ = sorted[sorted.length - 1].center.z - sorted[sorted.length - 1].halfExtents.z;
+  }
+
+  const zPad = 25;
+  const length = Math.max(190, gapMaxZ - gapMinZ + zPad * 2);
+  const centerZ = (gapMaxZ + gapMinZ) * 0.5;
+  const width = Math.max(170, maxX - minX + 140);
+  const centerX = (minX + maxX) * 0.5;
+
+  const surfaceY = Math.max(terrain.course.fallRespawnY + 0.8, minDeckBottomY - 1.4);
+  const bedY = Math.max(terrain.course.fallRespawnY - 0.2, surfaceY - 1.5);
+
+  return { centerX, centerZ, width, length, surfaceY, bedY };
+}
 
 const RIPPLE_VERT = /* glsl */ `
   varying vec2 vUv;
@@ -56,6 +113,7 @@ const RIPPLE_FRAG = /* glsl */ `
 
 /** Custom GLSL Reflector shader with ping-pong ripple normals, Fresnel transparency, and fog. */
 function createWaterReflectorShader(
+  bounds: BasinBounds,
   sunDir: THREE.Vector3,
   fogColor: THREE.Color,
   fogDensity: number,
@@ -69,7 +127,7 @@ function createWaterReflectorShader(
       textureMatrix: { value: null },
       tRipple: { value: null },
       uRippleTexel: { value: new THREE.Vector2(1 / RIPPLE_SIZE, 1 / RIPPLE_SIZE) },
-      uBasinBounds: { value: new THREE.Vector4(BASIN_CENTER_X, BASIN_CENTER_Z, BASIN_WIDTH, BASIN_LENGTH) },
+      uBasinBounds: { value: new THREE.Vector4(bounds.centerX, bounds.centerZ, bounds.width, bounds.length) },
       uTime: { value: 0 },
       uSunDir: { value: sunDir.clone().normalize() },
       uFogColor: { value: fogColor.clone() },
@@ -156,6 +214,7 @@ function createWaterReflectorShader(
 
 /** Custom GLSL shader for the submerged riverbed with animated Voronoi + dual-wave caustics. */
 function createCausticsBedMaterial(
+  bounds: BasinBounds,
   fogColor: THREE.Color,
   fogDensity: number,
   isNeon: boolean,
@@ -165,7 +224,7 @@ function createCausticsBedMaterial(
       uTime: { value: 0 },
       tRipple: { value: null },
       uUseRipples: { value: 1.0 },
-      uBasinBounds: { value: new THREE.Vector4(BASIN_CENTER_X, BASIN_CENTER_Z, BASIN_WIDTH, BASIN_LENGTH) },
+      uBasinBounds: { value: new THREE.Vector4(bounds.centerX, bounds.centerZ, bounds.width, bounds.length) },
       uFogColor: { value: fogColor.clone() },
       uFogDensity: { value: fogDensity },
       uDeepSand: { value: new THREE.Color(isNeon ? 0x05091a : 0x1b667a) },
@@ -264,6 +323,7 @@ function createCausticsBedMaterial(
 
 export class WaterBasin {
   readonly group = new THREE.Group();
+  readonly bounds: BasinBounds;
 
   private readonly bedMesh: THREE.Mesh;
   private readonly bedMat: THREE.ShaderMaterial;
@@ -289,8 +349,11 @@ export class WaterBasin {
     fogColor: THREE.Color,
     fogDensity: number,
     theme: SceneTheme = 'day',
+    terrain?: TerrainData,
   ) {
     const isNeon = theme === 'neon';
+    this.bounds = computeBasinBounds(terrain);
+    const b = this.bounds;
     // 1. Ping-pong 256×256 half-float heightfield targets
     const rtOpts: THREE.RenderTargetOptions = {
       type: THREE.HalfFloatType,
@@ -325,16 +388,16 @@ export class WaterBasin {
     this.rippleScene.add(this.rippleQuad);
 
     // 2. Submerged riverbed with animated Voronoi/dual-wave caustics
-    const bedGeo = new THREE.PlaneGeometry(BASIN_WIDTH, BASIN_LENGTH);
+    const bedGeo = new THREE.PlaneGeometry(b.width, b.length);
     bedGeo.rotateX(-Math.PI / 2);
-    this.bedMat = createCausticsBedMaterial(fogColor, fogDensity, isNeon);
+    this.bedMat = createCausticsBedMaterial(b, fogColor, fogDensity, isNeon);
     this.bedMat.uniforms.tRipple.value = this.rippleTargets[0].texture;
     this.bedMesh = new THREE.Mesh(bedGeo, this.bedMat);
-    this.bedMesh.position.set(BASIN_CENTER_X, SUBMERGED_BED_Y, BASIN_CENTER_Z);
+    this.bedMesh.position.set(b.centerX, b.bedY, b.centerZ);
     this.group.add(this.bedMesh);
 
     // 3. High-quality planar Reflector with ripple normals & Fresnel transparency
-    const reflGeo = new THREE.PlaneGeometry(BASIN_WIDTH, BASIN_LENGTH);
+    const reflGeo = new THREE.PlaneGeometry(b.width, b.length);
     const reflWidth = Math.max(256, Math.floor(width * 0.5));
     const reflHeight = Math.max(256, Math.floor(height * 0.5));
 
@@ -344,10 +407,10 @@ export class WaterBasin {
       textureHeight: reflHeight,
       color: isNeon ? 0x86c8f5 : 0x9bd7e8,
       multisample: 0,
-      shader: createWaterReflectorShader(sunDir, fogColor, fogDensity, isNeon),
+      shader: createWaterReflectorShader(b, sunDir, fogColor, fogDensity, isNeon),
     });
     this.reflector.rotation.x = -Math.PI / 2;
-    this.reflector.position.set(BASIN_CENTER_X, WATER_SURFACE_Y, BASIN_CENTER_Z);
+    this.reflector.position.set(b.centerX, b.surfaceY, b.centerZ);
     this.reflectorMat = this.reflector.material as THREE.ShaderMaterial;
     this.reflectorMat.uniforms.tRipple.value = this.rippleTargets[0].texture;
     this.reflectorMat.transparent = true;
@@ -355,7 +418,7 @@ export class WaterBasin {
     this.group.add(this.reflector);
 
     // 4. Lightweight Low-quality water tint sheet (zero extra render-target pass)
-    const lowGeo = new THREE.PlaneGeometry(BASIN_WIDTH, BASIN_LENGTH);
+    const lowGeo = new THREE.PlaneGeometry(b.width, b.length);
     lowGeo.rotateX(-Math.PI / 2);
     this.lowWaterMat = new THREE.MeshStandardMaterial({
       color: isNeon ? 0x0a2548 : 0x2d8dad,
@@ -366,7 +429,7 @@ export class WaterBasin {
       depthWrite: false,
     });
     this.lowWaterMesh = new THREE.Mesh(lowGeo, this.lowWaterMat);
-    this.lowWaterMesh.position.set(BASIN_CENTER_X, WATER_SURFACE_Y, BASIN_CENTER_Z);
+    this.lowWaterMesh.position.set(b.centerX, b.surfaceY, b.centerZ);
     this.lowWaterMesh.visible = false;
     this.group.add(this.lowWaterMesh);
   }
@@ -386,8 +449,9 @@ export class WaterBasin {
   }
 
   private worldToBasinUv(x: number, z: number): { u: number; v: number } | null {
-    const u = (x - (BASIN_CENTER_X - BASIN_WIDTH * 0.5)) / BASIN_WIDTH;
-    const v = (z - (BASIN_CENTER_Z - BASIN_LENGTH * 0.5)) / BASIN_LENGTH;
+    const b = this.bounds;
+    const u = (x - (b.centerX - b.width * 0.5)) / b.width;
+    const v = (z - (b.centerZ - b.length * 0.5)) / b.length;
     if (u < 0 || u > 1 || v < 0 || v > 1) return null;
     return { u, v };
   }
@@ -412,10 +476,10 @@ export class WaterBasin {
     let dropStrength = 0;
 
     const uv = this.worldToBasinUv(bikePos.x, bikePos.z);
-    if (uv && bikePos.y < WATER_SURFACE_Y + 2.8) {
+    if (uv && bikePos.y < this.bounds.surfaceY + 2.8) {
       dropU = uv.u;
       dropV = uv.v;
-      const plunged = this.prevBikeY >= WATER_SURFACE_Y && bikePos.y < WATER_SURFACE_Y;
+      const plunged = this.prevBikeY >= this.bounds.surfaceY && bikePos.y < this.bounds.surfaceY;
       dropRadius = plunged ? 0.045 : 0.028;
       dropStrength = plunged ? -0.95 : -0.22;
     } else {

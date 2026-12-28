@@ -216,12 +216,18 @@ function createSkyDome(sunDir: THREE.Vector3, theme: SceneTheme): THREE.Mesh {
 }
 
 /** Soft volumetric light-shaft cones angled strictly along the directional sun light. */
-function createLightShafts(sunDir: THREE.Vector3, theme: SceneTheme): {
+function createLightShafts(
+  sunDir: THREE.Vector3,
+  theme: SceneTheme,
+  terrain: TerrainData,
+): {
   group: THREE.Group;
   material: THREE.ShaderMaterial;
+  geometries: THREE.BufferGeometry[];
 } {
   const isNeon = theme === 'neon';
   const group = new THREE.Group();
+  const geometries: THREE.BufferGeometry[] = [];
   const shaftMat = new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
@@ -272,24 +278,37 @@ function createLightShafts(sunDir: THREE.Vector3, theme: SceneTheme): {
     sunDir.clone().normalize(),
   );
 
-  const placements = [
-    { pos: new THREE.Vector3(-8, 22, -45), rTop: 2.8, rBot: 8.5, height: 64 },
-    { pos: new THREE.Vector3(10, 26, -116), rTop: 3.2, rBot: 10.0, height: 72 },
-    { pos: new THREE.Vector3(-9, 28, -184), rTop: 3.0, rBot: 9.5, height: 76 },
-    { pos: new THREE.Vector3(12, 34, -242), rTop: 4.2, rBot: 13.0, height: 88 },
-    { pos: new THREE.Vector3(-6, 26, -305), rTop: 3.4, rBot: 11.0, height: 74 },
-  ];
+  // Place shafts evenly along the course span, lifted to match local deck elevation
+  const decks = terrain.boxes.filter((b) => b.isDeck).sort((a, b) => b.center.z - a.center.z);
+  const zMax = decks.length > 0 ? decks[0].center.z + decks[0].halfExtents.z : 16;
+  const zMin = decks.length > 0 ? decks[decks.length - 1].center.z - decks[decks.length - 1].halfExtents.z : -340;
+  const span = Math.max(zMax - zMin, 120);
+  const shaftCount = Math.min(8, Math.max(5, Math.round(span / 75)));
 
-  for (const p of placements) {
-    const geo = new THREE.CylinderGeometry(p.rTop, p.rBot, p.height, 18, 1, true);
+  for (let i = 0; i < shaftCount; i++) {
+    const t = (i + 0.5) / shaftCount;
+    const z = zMax - t * span;
+    let localTopY = 0;
+    for (const d of decks) {
+      if (z <= d.center.z + d.halfExtents.z + 30 && z >= d.center.z - d.halfExtents.z - 30) {
+        localTopY = Math.max(localTopY, d.center.y + d.halfExtents.y);
+      }
+    }
+    const side = i % 2 === 0 ? -1 : 1;
+    const rTop = 3.0 + (i % 3) * 0.45;
+    const rBot = 8.8 + (i % 3) * 1.4;
+    const height = 66 + (i % 3) * 8;
+
+    const geo = new THREE.CylinderGeometry(rTop, rBot, height, 18, 1, true);
+    geometries.push(geo);
     const mesh = new THREE.Mesh(geo, shaftMat);
-    mesh.position.copy(p.pos);
+    mesh.position.set(side * (8 + (i % 2) * 3), localTopY + 24 + (i % 2) * 4, z);
     mesh.quaternion.copy(alignQuat);
     mesh.frustumCulled = false;
     group.add(mesh);
   }
 
-  return { group, material: shaftMat };
+  return { group, material: shaftMat, geometries };
 }
 
 export class SceneManager {
@@ -307,11 +326,13 @@ export class SceneManager {
   private readonly godRaysPass: GodRaysPass;
   private readonly bloomPass: UnrealBloomPass;
   private readonly motionBlurPass: MotionBlurPass;
-  private readonly lightShaftsGroup: THREE.Group;
-  private readonly lightShaftsMat: THREE.ShaderMaterial;
+  private readonly terrainGroup = new THREE.Group();
+  private lightShaftsGroup!: THREE.Group;
+  private lightShaftsMat!: THREE.ShaderMaterial;
+  private lightShaftsGeometries: THREE.BufferGeometry[] = [];
   private readonly skyDome: THREE.Mesh;
-  private readonly waterBasin: WaterBasin;
-  private readonly roadsideProps: RoadsideProps;
+  private waterBasin!: WaterBasin;
+  private roadsideProps!: RoadsideProps;
   private readonly csm: CSM;
   private readonly cubeRenderTargets: [THREE.WebGLCubeRenderTarget, THREE.WebGLCubeRenderTarget];
   private cubeTargetIndex = 0;
@@ -321,6 +342,8 @@ export class SceneManager {
   private readonly chevronTextures: THREE.CanvasTexture[] = [];
   private readonly ownedMaterials: THREE.Material[] = [];
   private readonly ownedGeometries: THREE.BufferGeometry[] = [];
+  private readonly fogColor: THREE.Color;
+  private readonly fogDensity: number;
   private cubeFrameCounter = 0;
 
   private readonly sunDir = new THREE.Vector3(28, 42, 24).normalize();
@@ -356,6 +379,8 @@ export class SceneManager {
     const isNeon = theme === 'neon';
     const fogHex = isNeon ? 0x0e0a26 : 0x7fb0d9;
     const fogDensity = isNeon ? 0.0032 : 0.0026;
+    this.fogColor = new THREE.Color(fogHex);
+    this.fogDensity = fogDensity;
 
     this.scene.background = new THREE.Color(fogHex);
     this.scene.fog = new THREE.FogExp2(fogHex, fogDensity);
@@ -400,26 +425,10 @@ export class SceneManager {
 
     this.composer.addPass(new OutputPass());
 
-    // Sky dome + atmospheric light shafts
+    // Sky dome + course container group
     this.skyDome = createSkyDome(this.sunDir, theme);
     this.scene.add(this.skyDome);
-
-    const shafts = createLightShafts(this.sunDir, theme);
-    this.lightShaftsGroup = shafts.group;
-    this.lightShaftsMat = shafts.material;
-    this.scene.add(this.lightShaftsGroup);
-
-    // Strictly visual shallow water basin beneath both gap jumps (zero physics colliders)
-    const fogColor = new THREE.Color(fogHex);
-    this.waterBasin = new WaterBasin(
-      width,
-      height,
-      this.sunDir,
-      fogColor,
-      fogDensity,
-      theme,
-    );
-    this.scene.add(this.waterBasin.group);
+    this.scene.add(this.terrainGroup);
 
     // Lighting: cyan/magenta city bounce + moonlight in neon, warm daylight in day
     const hemi = isNeon
@@ -474,36 +483,100 @@ export class SceneManager {
     this.contactShadowMesh = new THREE.Mesh(contactGeo, this.contactShadowMat);
     this.scene.add(this.contactShadowMesh);
 
-    const setupShadowMaterial = (mat: THREE.MeshStandardMaterial): void => {
-      this.csm.setupMaterial(mat);
-    };
-
     this.particles = new ParticlePool(this.sunDir, theme);
-    this.bikeMesh = new BikeMesh(this.textures, this.sunDir, setupShadowMaterial, theme);
+    this.bikeMesh = new BikeMesh(this.textures, this.sunDir, this.setupShadowMaterial, theme);
     this.ghostBike = new GhostBike(theme);
-    this.buildTerrain(terrain, setupShadowMaterial);
-    this.roadsideProps = new RoadsideProps(
-      terrain,
-      this.textures,
-      this.sunDir,
-      setupShadowMaterial,
-      theme,
-    );
-    this.scene.add(this.roadsideProps.group);
     this.scene.add(this.bikeMesh.group);
     this.scene.add(this.ghostBike.group);
     this.scene.add(this.particles.mesh);
 
-    // Seed initial live reflection environment for bike & neon wet asphalt (targets start unbound)
-    this.updateBikeReflection(new THREE.Vector3(0, 1.5, 0), true);
-    const activeEnv = this.cubeRenderTargets[this.cubeTargetIndex].texture;
+    this.loadCourse(terrain);
+
+    window.addEventListener('resize', this.onResize);
+  }
+
+  private readonly setupShadowMaterial = (mat: THREE.MeshStandardMaterial): void => {
+    this.csm.setupMaterial(mat);
+  };
+
+  private disposeCourseAssets(): void {
+    if (this.waterBasin) {
+      this.scene.remove(this.waterBasin.group);
+      this.waterBasin.dispose();
+    }
+    if (this.roadsideProps) {
+      this.scene.remove(this.roadsideProps.group);
+      this.roadsideProps.dispose();
+    }
+    if (this.lightShaftsGroup) {
+      this.scene.remove(this.lightShaftsGroup);
+      for (const geo of this.lightShaftsGeometries) geo.dispose();
+      this.lightShaftsGeometries = [];
+      this.lightShaftsMat.dispose();
+    }
+    this.terrainGroup.clear();
+    this.checkpointArches.length = 0;
+    this.wetRoadMaterials.length = 0;
+    this.lastCheckpointIndex = -1;
+
+    for (const tex of this.chevronTextures) tex.dispose();
+    this.chevronTextures.length = 0;
+    for (const mat of this.ownedMaterials) mat.dispose();
+    this.ownedMaterials.length = 0;
+    for (const geo of this.ownedGeometries) geo.dispose();
+    this.ownedGeometries.length = 0;
+    for (const tex of this.clonedTextures) tex.dispose();
+    this.clonedTextures.length = 0;
+  }
+
+  /**
+   * Cleanly disposes all previous course meshes, materials, textures, props,
+   * water basin, and light shafts, then rebuilds the scene for the given terrain.
+   */
+  loadCourse(terrain: TerrainData): void {
+    this.disposeCourseAssets();
+
+    const width = Math.max(this.renderer.domElement.parentElement?.clientWidth ?? this.renderer.domElement.clientWidth, 1);
+    const height = Math.max(this.renderer.domElement.parentElement?.clientHeight ?? this.renderer.domElement.clientHeight, 1);
+
+    const shafts = createLightShafts(this.sunDir, this.theme, terrain);
+    this.lightShaftsGroup = shafts.group;
+    this.lightShaftsMat = shafts.material;
+    this.lightShaftsGeometries = shafts.geometries;
+    this.lightShaftsGroup.visible = this.quality === 'high';
+    this.scene.add(this.lightShaftsGroup);
+
+    this.waterBasin = new WaterBasin(
+      width,
+      height,
+      this.sunDir,
+      this.fogColor,
+      this.fogDensity,
+      this.theme,
+      terrain,
+    );
+    this.waterBasin.setHighQuality(this.quality === 'high');
+    this.scene.add(this.waterBasin.group);
+
+    this.buildTerrain(terrain, this.setupShadowMaterial);
+    this.roadsideProps = new RoadsideProps(
+      terrain,
+      this.textures,
+      this.sunDir,
+      this.setupShadowMaterial,
+      this.theme,
+    );
+    this.scene.add(this.roadsideProps.group);
+
+    const spawn = terrain.course.checkpoints[0]?.spawn ?? { x: 0, y: 1.5, z: 0 };
+    const spawnVec = new THREE.Vector3(spawn.x, spawn.y, spawn.z);
+    this.updateBikeReflection(spawnVec, true);
+    const activeEnv = this.quality === 'high' ? this.cubeRenderTargets[this.cubeTargetIndex].texture : null;
     this.bikeMesh.setEnvironmentMap(activeEnv);
     for (const mat of this.wetRoadMaterials) {
       mat.envMap = activeEnv;
       mat.needsUpdate = true;
     }
-
-    window.addEventListener('resize', this.onResize);
   }
 
   getQuality(): RenderQuality {
@@ -644,7 +717,7 @@ export class SceneManager {
 
       const strip = new THREE.Mesh(geo, mat);
       strip.position.set(x, y, (zStart + zEnd) * 0.5);
-      this.scene.add(strip);
+      this.terrainGroup.add(strip);
     };
 
     for (const box of boxes) {
@@ -700,7 +773,7 @@ export class SceneManager {
       deckMesh.position.set(box.center.x, box.center.y, box.center.z);
       deckMesh.receiveShadow = true;
       deckMesh.castShadow = true;
-      this.scene.add(deckMesh);
+      this.terrainGroup.add(deckMesh);
 
       if (box.isDeck) {
         const topY = box.center.y + box.halfExtents.y;
@@ -732,7 +805,7 @@ export class SceneManager {
         const lane = new THREE.Mesh(laneGeo, laneMat);
         lane.position.set(box.center.x, topY + 0.015, box.center.z);
         lane.receiveShadow = true;
-        this.scene.add(lane);
+        this.terrainGroup.add(lane);
 
         const stripGeo = new THREE.BoxGeometry(fullW, 0.08, 0.65);
         this.ownedGeometries.push(stripGeo);
@@ -741,14 +814,14 @@ export class SceneManager {
           const strip = new THREE.Mesh(stripGeo, hazardMat);
           strip.position.set(box.center.x, topY + 0.02, frontZ);
           strip.receiveShadow = true;
-          this.scene.add(strip);
+          this.terrainGroup.add(strip);
         }
         if (box.edgeMarkerBack) {
           const backZ = box.center.z - box.halfExtents.z + 0.325;
           const strip = new THREE.Mesh(stripGeo, hazardMat);
           strip.position.set(box.center.x, topY + 0.02, backZ);
           strip.receiveShadow = true;
-          this.scene.add(strip);
+          this.terrainGroup.add(strip);
         }
 
         // Neon chevrons ONLY on solid deck spans, explicitly stopped before every gap edge!
@@ -757,7 +830,7 @@ export class SceneManager {
           const deckEnd = box.center.z - box.halfExtents.z;
           const safeStart = box.edgeMarkerFront ? deckStart - 2.2 : deckStart - 1.5;
           const safeEnd = box.edgeMarkerBack ? deckEnd + 2.4 : deckEnd + 1.5;
-          addChevronStrip(0, topY + 0.03, safeStart, safeEnd, 2.7);
+          addChevronStrip(box.center.x, topY + 0.03, safeStart, safeEnd, 2.7);
         }
       }
     }
@@ -799,7 +872,7 @@ export class SceneManager {
       const mesh = new THREE.Mesh(geo, mat);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
-      this.scene.add(mesh);
+      this.terrainGroup.add(mesh);
     }
 
     // Add glowing ramp-lip edge bars on takeoff ramps in neon mode so jump launches read unmistakably
@@ -810,13 +883,14 @@ export class SceneManager {
         const lipGeo = new THREE.BoxGeometry(seg.width, 0.14, 0.55);
         this.ownedGeometries.push(lipGeo);
         const lipBar = new THREE.Mesh(lipGeo, hazardMat);
-        lipBar.position.set(0, seg.endY + 0.06, lipZ + 0.25);
-        this.scene.add(lipBar);
+        lipBar.position.set(seg.xOffset ?? 0, seg.endY + 0.06, lipZ + 0.25);
+        this.terrainGroup.add(lipBar);
       }
     }
 
     // Build checkpoint arches with Fresnel rim + selective emissive bloom
     const pillarGeo = new THREE.BoxGeometry(0.42, 6.2, 0.42);
+    this.ownedGeometries.push(pillarGeo);
     for (const cp of course.checkpoints) {
       if (!cp.showArch) continue;
 
@@ -838,22 +912,24 @@ export class SceneManager {
         rimStrength: 0.75,
         rimPower: 2.3,
       });
+      this.ownedMaterials.push(archMat);
 
       const leftPillar = new THREE.Mesh(pillarGeo, archMat);
-      leftPillar.position.set(-span * 0.5, cp.deckY + 3.1, cp.triggerZ);
+      leftPillar.position.set(cp.spawn.x - span * 0.5, cp.deckY + 3.1, cp.triggerZ);
       leftPillar.castShadow = true;
       leftPillar.receiveShadow = true;
 
       const rightPillar = leftPillar.clone();
-      rightPillar.position.x = span * 0.5;
+      rightPillar.position.x = cp.spawn.x + span * 0.5;
 
       const barGeo = new THREE.BoxGeometry(span + 0.42, 0.5, 0.45);
+      this.ownedGeometries.push(barGeo);
       const topBar = new THREE.Mesh(barGeo, archMat);
-      topBar.position.set(0, cp.deckY + 6.2, cp.triggerZ);
+      topBar.position.set(cp.spawn.x, cp.deckY + 6.2, cp.triggerZ);
       topBar.castShadow = true;
       topBar.receiveShadow = true;
 
-      this.scene.add(leftPillar, rightPillar, topBar);
+      this.terrainGroup.add(leftPillar, rightPillar, topBar);
       this.checkpointArches.push({ id: cp.id, material: archMat });
     }
   }
@@ -1059,25 +1135,21 @@ export class SceneManager {
 
   dispose(): void {
     window.removeEventListener('resize', this.onResize);
+    this.disposeCourseAssets();
     this.composer.dispose();
     this.heatHazePass.dispose();
     this.godRaysPass.dispose();
     this.bloomPass.dispose();
     this.motionBlurPass.dispose();
-    this.waterBasin.dispose();
-    this.roadsideProps.dispose();
     this.bikeMesh.dispose();
     this.ghostBike.dispose();
     this.csm.dispose();
     this.cubeRenderTargets[0].dispose();
     this.cubeRenderTargets[1].dispose();
-    for (const tex of this.chevronTextures) tex.dispose();
-    for (const mat of this.ownedMaterials) mat.dispose();
-    for (const geo of this.ownedGeometries) geo.dispose();
-    for (const tex of this.clonedTextures) tex.dispose();
+    this.contactShadowMesh.geometry.dispose();
+    this.contactShadowMat.dispose();
     this.textures.dispose();
     this.particles.dispose();
-    this.lightShaftsMat.dispose();
     if (this.skyDome.material instanceof THREE.Material) {
       this.skyDome.material.dispose();
     }

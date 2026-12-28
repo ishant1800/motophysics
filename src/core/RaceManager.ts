@@ -1,4 +1,16 @@
 export type RaceState = 'TITLE' | 'COUNTDOWN' | 'RACING' | 'FINISHED';
+export type MedalTier = 'gold' | 'silver' | 'bronze' | 'none';
+
+export interface MedalTargetTimes {
+  gold: number;
+  silver: number;
+  bronze: number;
+}
+
+export interface NextMedalTarget {
+  tier: Exclude<MedalTier, 'none'>;
+  time: number;
+}
 
 export interface GhostSample {
   t: number;
@@ -52,6 +64,8 @@ export interface FinishSummary {
   finalTime: number;
   bestTime: number;
   isNewPb: boolean;
+  medal: MedalTier;
+  nextMedal: NextMedalTarget | null;
   trickScore: number;
   splits: FinishSplitRow[];
 }
@@ -72,8 +86,65 @@ export interface StorageLike {
   setItem(key: string, value: string): void;
 }
 
-export const PB_STORAGE_KEY = 'motophysics:pb:v1';
+export const LEGACY_PB_STORAGE_KEY = 'motophysics:pb:v1';
+export const PB_STORAGE_KEY = LEGACY_PB_STORAGE_KEY;
 export const PB_SCHEMA_VERSION = 1;
+export const DEFAULT_LEVEL_ID = 'level-1';
+
+export function getPersonalBestStorageKey(levelId: string): string {
+  return `${LEGACY_PB_STORAGE_KEY}:${levelId}`;
+}
+
+export function computeMedal(
+  timeSeconds: number | null | undefined,
+  targetTimes?: MedalTargetTimes | null,
+): MedalTier {
+  if (!isFiniteNumber(timeSeconds) || timeSeconds <= 0 || !targetTimes) return 'none';
+  if (timeSeconds <= targetTimes.gold) return 'gold';
+  if (timeSeconds <= targetTimes.silver) return 'silver';
+  if (timeSeconds <= targetTimes.bronze) return 'bronze';
+  return 'none';
+}
+
+export function getNextMedalTarget(
+  timeSeconds: number,
+  targetTimes?: MedalTargetTimes | null,
+): NextMedalTarget | null {
+  if (!isFiniteNumber(timeSeconds) || timeSeconds <= 0 || !targetTimes) return null;
+  if (timeSeconds <= targetTimes.gold) return null;
+  if (timeSeconds <= targetTimes.silver) return { tier: 'gold', time: targetTimes.gold };
+  if (timeSeconds <= targetTimes.bronze) return { tier: 'silver', time: targetTimes.silver };
+  return { tier: 'bronze', time: targetTimes.bronze };
+}
+
+function migrateLegacyLevel1(storage: StorageLike | null, levelId: string): void {
+  if (!storage || levelId !== DEFAULT_LEVEL_ID) return;
+  try {
+    const key = getPersonalBestStorageKey(levelId);
+    if (storage.getItem(key) !== null) return;
+    const legacyRaw = storage.getItem(LEGACY_PB_STORAGE_KEY);
+    if (!legacyRaw) return;
+    const parsed = parsePersonalBest(legacyRaw);
+    if (parsed) {
+      storage.setItem(key, JSON.stringify(parsed));
+    }
+  } catch {
+    // Ignore storage access / quota errors gracefully
+  }
+}
+
+export function loadLevelPersonalBest(
+  levelId: string,
+  storage: StorageLike | null = getDefaultStorage(),
+): PersonalBestRecord | null {
+  if (!storage) return null;
+  try {
+    migrateLegacyLevel1(storage, levelId);
+    return parsePersonalBest(storage.getItem(getPersonalBestStorageKey(levelId)));
+  } catch {
+    return null;
+  }
+}
 export const RACE_FIXED_DT = 1 / 60;
 export const COUNTDOWN_SECONDS = 3;
 export const GHOST_SAMPLE_EVERY_STEPS = 3; // 20 Hz at 60 Hz physics step
@@ -165,9 +236,12 @@ function getDefaultStorage(): StorageLike | null {
 }
 
 export class RaceManager {
+  private readonly levelId: string;
   private readonly checkpointLabels: string[];
   private readonly finishCheckpointIndex: number;
   private readonly storage: StorageLike | null;
+  private readonly storageKey: string;
+  private readonly targetTimes: MedalTargetTimes | null;
 
   private state: RaceState = 'TITLE';
   private paused = false;
@@ -187,26 +261,26 @@ export class RaceManager {
   constructor(
     checkpointLabels: string[],
     storage: StorageLike | null = getDefaultStorage(),
+    levelId: string = DEFAULT_LEVEL_ID,
+    targetTimes: MedalTargetTimes | null = null,
   ) {
+    this.levelId = levelId;
     this.checkpointLabels = checkpointLabels;
     this.finishCheckpointIndex = Math.max(0, checkpointLabels.length - 1);
     this.storage = storage;
-    this.pb = this.loadPersonalBest();
+    this.storageKey = getPersonalBestStorageKey(levelId);
+    this.targetTimes = targetTimes;
+    this.pb = loadLevelPersonalBest(levelId, storage);
   }
 
-  private loadPersonalBest(): PersonalBestRecord | null {
-    if (!this.storage) return null;
-    try {
-      return parsePersonalBest(this.storage.getItem(PB_STORAGE_KEY));
-    } catch {
-      return null;
-    }
+  getLevelId(): string {
+    return this.levelId;
   }
 
   private savePersonalBest(record: PersonalBestRecord): void {
     if (!this.storage) return;
     try {
-      this.storage.setItem(PB_STORAGE_KEY, JSON.stringify(record));
+      this.storage.setItem(this.storageKey, JSON.stringify(record));
     } catch {
       // Ignore quota / security errors gracefully
     }
@@ -233,13 +307,21 @@ export class RaceManager {
   }
 
   startRace(): void {
+    this.paused = false;
     this.resetRunState();
     this.state = 'COUNTDOWN';
   }
 
   restartRace(): void {
+    this.paused = false;
     this.resetRunState();
     this.state = 'COUNTDOWN';
+  }
+
+  returnToTitle(): void {
+    this.paused = false;
+    this.resetRunState();
+    this.state = 'TITLE';
   }
 
   private resetRunState(): void {
@@ -375,6 +457,8 @@ export class RaceManager {
       finalTime,
       bestTime: this.pb?.bestTime ?? finalTime,
       isNewPb,
+      medal: computeMedal(finalTime, this.targetTimes),
+      nextMedal: getNextMedalTarget(finalTime, this.targetTimes),
       trickScore,
       splits: splitRows,
     };

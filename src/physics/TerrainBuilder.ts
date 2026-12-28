@@ -13,6 +13,7 @@ export interface DeckSegment {
   topY: number;
   thickness: number;
   color: number;
+  xOffset?: number;
   edgeMarkerFront?: boolean;
   edgeMarkerBack?: boolean;
 }
@@ -28,6 +29,7 @@ export interface WhoopsSegment {
   baseY: number;
   samplesPerWave: number;
   color: number;
+  xOffset?: number;
 }
 
 export interface RampSegment {
@@ -41,6 +43,7 @@ export interface RampSegment {
   curvePower: number;
   segments: number;
   color: number;
+  xOffset?: number;
 }
 
 export interface LandingSegment {
@@ -56,6 +59,7 @@ export interface LandingSegment {
   curvePower: number;
   segments: number;
   color: number;
+  xOffset?: number;
 }
 
 export type CourseSegment =
@@ -74,9 +78,17 @@ export interface CheckpointDef {
   showArch: boolean;
 }
 
+export interface TargetTimes {
+  gold: number;
+  silver: number;
+  bronze: number;
+}
+
 export interface CourseDefinition {
+  id: string;
   name: string;
   fallRespawnY: number;
+  targetTimes?: TargetTimes;
   segments: CourseSegment[];
   checkpoints: CheckpointDef[];
 }
@@ -119,7 +131,8 @@ interface ProfilePoint {
  *   -> Mega Ramp (ramp -196..-222, 22m void -222..-244, landing -244..-292) -> Finish CP3 (z = -302)
  */
 export const PHASE2_COURSE: CourseDefinition = {
-  name: 'MotoPhysics Stunt Course',
+  id: 'level-1',
+  name: 'City Warmup',
   fallRespawnY: -6,
   segments: [
     // Deck 1: start straight, whoops bed, and gap jump approach
@@ -281,6 +294,7 @@ function buildExtrudedPrism(
   width: number,
   bottomY: number,
   color: number,
+  xOffset = 0,
 ): TerrainMeshData {
   const hw = width * 0.5;
   const positions: number[] = [];
@@ -292,7 +306,11 @@ function buildExtrudedPrism(
     cx: number, cy: number, cz: number,
   ): void => {
     const base = positions.length / 3;
-    positions.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+    positions.push(
+      ax + xOffset, ay, az,
+      bx + xOffset, by, bz,
+      cx + xOffset, cy, cz,
+    );
     indices.push(base, base + 1, base + 2);
   };
 
@@ -355,7 +373,7 @@ function buildSegmentGeometry(segment: CourseSegment): {
         box: {
           name: segment.name,
           center: {
-            x: 0,
+            x: segment.xOffset ?? 0,
             y: segment.topY - segment.thickness * 0.5,
             z: centerZ,
           },
@@ -390,6 +408,7 @@ function buildSegmentGeometry(segment: CourseSegment): {
           segment.width,
           segment.baseY,
           segment.color,
+          segment.xOffset ?? 0,
         ),
       };
     }
@@ -411,6 +430,7 @@ function buildSegmentGeometry(segment: CourseSegment): {
           segment.width,
           segment.startY,
           segment.color,
+          segment.xOffset ?? 0,
         ),
       };
     }
@@ -453,6 +473,7 @@ function buildSegmentGeometry(segment: CourseSegment): {
           segment.width,
           segment.baseY,
           segment.color,
+          segment.xOffset ?? 0,
         ),
       };
     }

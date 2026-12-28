@@ -1,10 +1,21 @@
 import * as THREE from 'three';
 import { InputManager, type InputState } from './InputManager.ts';
 import { TrickTracker } from './TrickTracker.ts';
-import { RaceManager } from './RaceManager.ts';
+import {
+  computeMedal,
+  loadLevelPersonalBest,
+  RaceManager,
+} from './RaceManager.ts';
 import { PhysicsWorld } from '../physics/PhysicsWorld.ts';
+import type { CourseDefinition } from '../physics/TerrainBuilder.ts';
+import { LEVEL_1, LEVELS } from '../physics/Levels.ts';
 import { SceneManager } from '../render/SceneManager.ts';
-import { TelemetryHUD } from '../ui/TelemetryHUD.ts';
+import type { SceneTheme } from '../render/Theme.ts';
+import {
+  TelemetryHUD,
+  type LevelCardSummary,
+  type RaceProgressData,
+} from '../ui/TelemetryHUD.ts';
 import { EngineAudio } from '../audio/EngineAudio.ts';
 
 const MAX_FRAME_DELTA = 0.05; // cap at 50 ms to avoid spiral of death
@@ -15,15 +26,17 @@ const ZERO_INPUT: InputState = {
   rearBrake: false,
   resetPressed: false,
   restartPressed: false,
+  pausePressed: false,
 };
 
 export class Engine {
-  private readonly physics: PhysicsWorld;
+  private physics: PhysicsWorld;
+  private readonly levels: readonly CourseDefinition[];
   private readonly input: InputManager;
   private readonly sceneManager: SceneManager;
   private readonly hud: TelemetryHUD;
   private readonly tricks = new TrickTracker();
-  private readonly race: RaceManager;
+  private race: RaceManager;
   private readonly audio: EngineAudio;
 
   private rafId: number | null = null;
@@ -33,6 +46,8 @@ export class Engine {
   private fps = 60;
   private fpsFrames = 0;
   private fpsTimer = 0;
+  private manualPaused = false;
+  private hiddenPaused = false;
 
   private readonly prevPos = new THREE.Vector3();
   private readonly currPos = new THREE.Vector3();
@@ -43,7 +58,8 @@ export class Engine {
   private readonly interpQuat = new THREE.Quaternion();
 
   private readonly onVisibilityChange = (): void => {
-    this.race.setPaused(document.hidden);
+    this.hiddenPaused = document.hidden;
+    this.syncPauseState();
     if (!document.hidden) {
       this.lastTimeMs = performance.now();
     }
@@ -51,6 +67,7 @@ export class Engine {
 
   private constructor(
     physics: PhysicsWorld,
+    levels: readonly CourseDefinition[],
     input: InputManager,
     sceneManager: SceneManager,
     hud: TelemetryHUD,
@@ -58,26 +75,53 @@ export class Engine {
     race: RaceManager,
   ) {
     this.physics = physics;
+    this.levels = levels;
     this.input = input;
     this.sceneManager = sceneManager;
     this.hud = hud;
     this.audio = audio;
     this.race = race;
 
-    this.race.setPaused(document.hidden);
+    this.hiddenPaused = document.hidden;
+    this.syncPauseState();
     document.addEventListener('visibilitychange', this.onVisibilityChange);
 
     this.syncSnapshotsFromPhysics(true);
     this.sceneManager.snapCamera(this.currPos, this.currQuat);
+    this.refreshHudLevelMeta();
   }
 
-  static async create(container: HTMLElement): Promise<Engine> {
-    const physics = await PhysicsWorld.create();
+  private static buildLevelCards(levels: readonly CourseDefinition[]): LevelCardSummary[] {
+    return levels.map((lvl) => {
+      const pb = loadLevelPersonalBest(lvl.id);
+      const bestTime = pb?.bestTime ?? null;
+      return {
+        id: lvl.id,
+        name: lvl.name,
+        checkpointCount: Math.max(0, lvl.checkpoints.length - 1),
+        bestTime,
+        medal: computeMedal(bestTime, lvl.targetTimes ?? null),
+        targetTimes: lvl.targetTimes ?? null,
+      };
+    });
+  }
+
+  static async create(
+    container: HTMLElement,
+    course: CourseDefinition = LEVEL_1,
+    levels: readonly CourseDefinition[] = LEVELS,
+  ): Promise<Engine> {
+    const physics = await PhysicsWorld.create(course);
     const input = new InputManager();
     const sceneManager = new SceneManager(container, physics.terrain);
     const audio = new EngineAudio();
     const checkpointLabels = physics.terrain.course.checkpoints.map((cp) => cp.label);
-    const race = new RaceManager(checkpointLabels);
+    const race = new RaceManager(
+      checkpointLabels,
+      undefined,
+      course.id,
+      course.targetTimes ?? null,
+    );
 
     let engineRef: Engine | null = null;
     const hud = new TelemetryHUD(
@@ -87,6 +131,19 @@ export class Engine {
         initialAudioEnabled: audio.isEnabled(),
         onToggleQuality: () => sceneManager.toggleQuality(),
         initialQuality: sceneManager.getQuality(),
+        onSwitchTheme: (nextTheme: SceneTheme) => {
+          const url = new URL(window.location.href);
+          url.searchParams.set('theme', nextTheme);
+          const currentId = engineRef?.getCurrentLevel().id ?? course.id;
+          url.searchParams.set('level', currentId);
+          window.location.assign(url.toString());
+        },
+        onSelectLevel: (levelId: string) => {
+          const target = levels.find((l) => l.id === levelId);
+          if (target && engineRef) {
+            void engineRef.loadLevel(target);
+          }
+        },
         onPlay: () => {
           audio.unlock();
           engineRef?.handleFullRestart();
@@ -95,21 +152,141 @@ export class Engine {
           audio.unlock();
           engineRef?.handleFullRestart();
         },
+        onNextLevel: () => {
+          audio.unlock();
+          const current = engineRef?.getCurrentLevel();
+          if (!current || !engineRef) return;
+          const idx = levels.findIndex((l) => l.id === current.id);
+          const next = idx >= 0 && idx + 1 < levels.length ? levels[idx + 1] : null;
+          if (next) {
+            void engineRef.loadLevel(next).then(() => {
+              engineRef?.handleFullRestart();
+            });
+          }
+        },
+        onResume: () => {
+          engineRef?.setManualPaused(false);
+        },
+        onRestartFromPause: () => {
+          audio.unlock();
+          engineRef?.handleFullRestart();
+        },
+        onOpenLevelSelect: () => {
+          engineRef?.returnToLevelSelect();
+        },
       },
       sceneManager.theme,
+      Engine.buildLevelCards(levels),
+      course.id,
     );
 
-    const engine = new Engine(physics, input, sceneManager, hud, audio, race);
+    const engine = new Engine(physics, levels, input, sceneManager, hud, audio, race);
     engineRef = engine;
     return engine;
   }
 
+  private syncPauseState(): void {
+    this.race.setPaused(this.manualPaused || this.hiddenPaused);
+  }
+
+  private setManualPaused(paused: boolean): void {
+    this.manualPaused = paused;
+    this.syncPauseState();
+    this.lastTimeMs = performance.now();
+  }
+
+  private returnToLevelSelect(): void {
+    this.manualPaused = false;
+    this.physics.restartCourse();
+    this.tricks.onRestart();
+    this.race.returnToTitle();
+    this.syncPauseState();
+    this.sceneManager.particles.clear();
+    this.snapToCurrentState();
+    this.refreshHudLevelMeta();
+  }
+
+  private refreshHudLevelMeta(): void {
+    const current = this.physics.terrain.course;
+    const idx = this.levels.findIndex((l) => l.id === current.id);
+    const hasNextLevel = idx >= 0 && idx + 1 < this.levels.length;
+    this.hud.setLevelMeta(
+      Engine.buildLevelCards(this.levels),
+      current.id,
+      current.name,
+      hasNextLevel,
+    );
+  }
+
+  private updateUrlLevelParam(levelId: string): void {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('level', levelId);
+      window.history.replaceState(null, '', url.toString());
+    } catch {
+      // Ignore restricted history contexts
+    }
+  }
+
+  async loadLevel(course: CourseDefinition): Promise<void> {
+    this.manualPaused = false;
+    const nextPhysics = await PhysicsWorld.create(course);
+    const prevPhysics = this.physics;
+    this.physics = nextPhysics;
+    prevPhysics.dispose();
+
+    this.sceneManager.loadCourse(nextPhysics.terrain);
+    this.sceneManager.particles.clear();
+    this.tricks.onRestart();
+
+    const checkpointLabels = nextPhysics.terrain.course.checkpoints.map((cp) => cp.label);
+    this.race = new RaceManager(
+      checkpointLabels,
+      undefined,
+      course.id,
+      course.targetTimes ?? null,
+    );
+    this.syncPauseState();
+    this.snapToCurrentState();
+    this.updateUrlLevelParam(course.id);
+    this.refreshHudLevelMeta();
+  }
+
+  getCurrentLevel(): CourseDefinition {
+    return this.physics.terrain.course;
+  }
+
   private handleFullRestart(): void {
+    this.manualPaused = false;
     this.physics.restartCourse();
     this.tricks.onRestart();
     this.race.restartRace();
+    this.syncPauseState();
     this.sceneManager.particles.clear();
     this.snapToCurrentState();
+  }
+
+  private buildProgressData(
+    playerZ: number,
+    ghostPose: { pz: number } | null,
+  ): RaceProgressData {
+    const cps = this.physics.terrain.course.checkpoints;
+    const startZ = cps[0]?.triggerZ ?? 0;
+    const finishZ = cps[cps.length - 1]?.triggerZ ?? -1;
+    const span = startZ - finishZ;
+    const clamp01 = (v: number): number => Math.min(Math.max(v, 0), 1);
+    const toProgress = (z: number): number => (span > 0.001 ? clamp01((startZ - z) / span) : 0);
+
+    const checkpointMarks: number[] = [];
+    for (let i = 1; i < cps.length - 1; i++) {
+      checkpointMarks.push(toProgress(cps[i].triggerZ));
+    }
+
+    return {
+      player: toProgress(playerZ),
+      ghost: ghostPose ? toProgress(ghostPose.pz) : null,
+      checkpoints: checkpointMarks,
+    };
   }
 
   start(): void {
@@ -136,6 +313,11 @@ export class Engine {
 
     const rawInput = this.input.sample();
     const raceState = this.race.getState();
+
+    // Esc or P toggles manual pause during RACING
+    if (rawInput.pausePressed && raceState === 'RACING') {
+      this.setManualPaused(!this.manualPaused);
+    }
 
     // Shift+R restarts the entire race from countdown in any active/finished state
     if (rawInput.restartPressed && raceState !== 'TITLE') {
@@ -205,6 +387,7 @@ export class Engine {
       }
 
       // Advance deterministic step-counted race state machine & ghost recorder
+      const prevState = this.race.getState();
       this.race.step(
         postCheckpoint.index,
         postState.position,
@@ -212,6 +395,9 @@ export class Engine {
         this.tricks.getSnapshot().score,
         fixedDt,
       );
+      if (prevState !== 'FINISHED' && this.race.getState() === 'FINISHED') {
+        this.refreshHudLevelMeta();
+      }
 
       if (stepResult.respawned) {
         this.sceneManager.particles.clear();
@@ -273,7 +459,8 @@ export class Engine {
       inputLocked ? 0 : driveInput.throttle,
       ghostPose,
     );
-    this.hud.update(state, checkpoint, trickSnapshot, raceSnapshot, this.fps);
+    const progressData = this.buildProgressData(state.position.z, ghostPose);
+    this.hud.update(state, checkpoint, trickSnapshot, raceSnapshot, this.fps, progressData);
   };
 
   private snapToCurrentState(): void {
