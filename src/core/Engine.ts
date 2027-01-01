@@ -48,6 +48,7 @@ export class Engine {
   private fpsTimer = 0;
   private manualPaused = false;
   private hiddenPaused = false;
+  private levelLoadSeq = 0;
 
   private readonly prevPos = new THREE.Vector3();
   private readonly currPos = new THREE.Vector3();
@@ -159,8 +160,8 @@ export class Engine {
           const idx = levels.findIndex((l) => l.id === current.id);
           const next = idx >= 0 && idx + 1 < levels.length ? levels[idx + 1] : null;
           if (next) {
-            void engineRef.loadLevel(next).then(() => {
-              engineRef?.handleFullRestart();
+            void engineRef.loadLevel(next).then((loaded) => {
+              if (loaded) engineRef?.handleFullRestart();
             });
           }
         },
@@ -197,11 +198,14 @@ export class Engine {
 
   private returnToLevelSelect(): void {
     this.manualPaused = false;
+    this.input.clearQueued();
     this.physics.restartCourse();
     this.tricks.onRestart();
     this.race.returnToTitle();
     this.syncPauseState();
+    this.lastTimeMs = performance.now();
     this.sceneManager.particles.clear();
+    this.sceneManager.resetRival();
     this.snapToCurrentState();
     this.refreshHudLevelMeta();
   }
@@ -228,9 +232,15 @@ export class Engine {
     }
   }
 
-  async loadLevel(course: CourseDefinition): Promise<void> {
+  async loadLevel(course: CourseDefinition): Promise<boolean> {
+    const seq = ++this.levelLoadSeq;
     this.manualPaused = false;
+    this.input.clearQueued();
     const nextPhysics = await PhysicsWorld.create(course);
+    if (seq !== this.levelLoadSeq) {
+      nextPhysics.dispose();
+      return false;
+    }
     const prevPhysics = this.physics;
     this.physics = nextPhysics;
     prevPhysics.dispose();
@@ -247,9 +257,11 @@ export class Engine {
       course.targetTimes ?? null,
     );
     this.syncPauseState();
+    this.lastTimeMs = performance.now();
     this.snapToCurrentState();
     this.updateUrlLevelParam(course.id);
     this.refreshHudLevelMeta();
+    return true;
   }
 
   getCurrentLevel(): CourseDefinition {
@@ -258,11 +270,14 @@ export class Engine {
 
   private handleFullRestart(): void {
     this.manualPaused = false;
+    this.input.clearQueued();
     this.physics.restartCourse();
     this.tricks.onRestart();
     this.race.restartRace();
     this.syncPauseState();
+    this.lastTimeMs = performance.now();
     this.sceneManager.particles.clear();
+    this.sceneManager.resetRival();
     this.snapToCurrentState();
   }
 
@@ -457,7 +472,9 @@ export class Engine {
       checkpoint,
       frameDt,
       inputLocked ? 0 : driveInput.throttle,
-      ghostPose,
+      raceSnapshot.state,
+      raceSnapshot.paused,
+      raceSnapshot.countdownDisplay,
     );
     const progressData = this.buildProgressData(state.position.z, ghostPose);
     this.hud.update(state, checkpoint, trickSnapshot, raceSnapshot, this.fps, progressData);

@@ -8,7 +8,7 @@ import { CSM } from 'three/examples/jsm/csm/CSM.js';
 import type { TerrainData, TerrainMeshData } from '../physics/TerrainBuilder.ts';
 import type { BikeState } from '../physics/BikeController.ts';
 import type { CheckpointState } from '../physics/PhysicsWorld.ts';
-import type { InterpolatedGhostPose } from '../core/RaceManager.ts';
+import type { RaceState } from '../core/RaceManager.ts';
 import { BikeMesh, applySurfaceShader } from './BikeMesh.ts';
 import { GhostBike } from './GhostBike.ts';
 import { ParticlePool } from './ParticlePool.ts';
@@ -392,7 +392,8 @@ export class SceneManager {
     this.camera.position.copy(this.cameraPos);
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+    this.renderer.setPixelRatio(pixelRatio);
     this.renderer.setSize(width, height);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
@@ -400,9 +401,17 @@ export class SceneManager {
     this.renderer.toneMappingExposure = isNeon ? 1.02 : 1.06;
     container.appendChild(this.renderer.domElement);
 
-    // Post-processing composer (reusing existing passes only)
-    this.composer = new EffectComposer(this.renderer);
-    this.composer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    // Post-processing composer with WebGL2 MSAA target so High stays as crisp as native AA
+    const composerTarget = new THREE.WebGLRenderTarget(
+      Math.max(1, Math.floor(width * pixelRatio)),
+      Math.max(1, Math.floor(height * pixelRatio)),
+      {
+        type: THREE.HalfFloatType,
+        samples: this.renderer.capabilities.isWebGL2 ? 4 : 0,
+      },
+    );
+    this.composer = new EffectComposer(this.renderer, composerTarget);
+    this.composer.setPixelRatio(pixelRatio);
     this.composer.setSize(width, height);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
 
@@ -412,11 +421,12 @@ export class SceneManager {
     this.godRaysPass = new GodRaysPass();
     this.composer.addPass(this.godRaysPass.pass);
 
+    // Tight selective bloom: threshold > 1.0 so ONLY true HDR emissive strips glow
     this.bloomPass = new UnrealBloomPass(
       new THREE.Vector2(width, height),
-      isNeon ? 0.6 : 0.36,
-      isNeon ? 0.45 : 0.32,
-      isNeon ? 0.72 : 1.25,
+      isNeon ? 0.28 : 0.14,
+      isNeon ? 0.2 : 0.16,
+      isNeon ? 1.05 : 1.35,
     );
     this.composer.addPass(this.bloomPass);
 
@@ -485,7 +495,13 @@ export class SceneManager {
 
     this.particles = new ParticlePool(this.sunDir, theme);
     this.bikeMesh = new BikeMesh(this.textures, this.sunDir, this.setupShadowMaterial, theme);
-    this.ghostBike = new GhostBike(theme);
+    this.ghostBike = new GhostBike(
+      this.textures,
+      this.sunDir,
+      this.setupShadowMaterial,
+      theme,
+      terrain.course,
+    );
     this.scene.add(this.bikeMesh.group);
     this.scene.add(this.ghostBike.group);
     this.scene.add(this.particles.mesh);
@@ -566,13 +582,17 @@ export class SceneManager {
       this.setupShadowMaterial,
       this.theme,
     );
+    this.roadsideProps.setAnisotropy(this.renderer.capabilities.getMaxAnisotropy());
+    this.roadsideProps.setHighQuality(this.quality === 'high');
     this.scene.add(this.roadsideProps.group);
 
+    this.ghostBike.loadCourse(terrain.course);
     const spawn = terrain.course.checkpoints[0]?.spawn ?? { x: 0, y: 1.5, z: 0 };
     const spawnVec = new THREE.Vector3(spawn.x, spawn.y, spawn.z);
     this.updateBikeReflection(spawnVec, true);
     const activeEnv = this.quality === 'high' ? this.cubeRenderTargets[this.cubeTargetIndex].texture : null;
     this.bikeMesh.setEnvironmentMap(activeEnv);
+    this.ghostBike.setEnvironmentMap(activeEnv);
     for (const mat of this.wetRoadMaterials) {
       mat.envMap = activeEnv;
       mat.needsUpdate = true;
@@ -589,11 +609,13 @@ export class SceneManager {
     const isNeon = this.theme === 'neon';
     this.lightShaftsGroup.visible = isHigh;
     this.waterBasin.setHighQuality(isHigh);
+    this.roadsideProps.setHighQuality(isHigh);
     this.heatHazePass.setEnabled(isHigh);
     this.godRaysPass.setEnabled(isHigh);
     this.motionBlurPass.setEnabled(isHigh);
     const activeEnv = this.cubeRenderTargets[this.cubeTargetIndex].texture;
     this.bikeMesh.setEnvironmentMap(isHigh ? activeEnv : null);
+    this.ghostBike.setEnvironmentMap(isHigh ? activeEnv : null);
     for (const mat of this.wetRoadMaterials) {
       mat.envMap = isHigh ? activeEnv : null;
       mat.needsUpdate = true;
@@ -621,12 +643,14 @@ export class SceneManager {
 
     const prevShadowAuto = this.renderer.shadowMap.autoUpdate;
     const prevBikeVis = this.bikeMesh.group.visible;
+    const prevGhostVis = this.ghostBike.group.visible;
     const prevContactVis = this.contactShadowMesh.visible;
     const prevParticlesVis = this.particles.mesh.visible;
     const prevReflVis = this.waterBasin.getReflectorVisible();
 
     this.renderer.shadowMap.autoUpdate = false;
     this.bikeMesh.group.visible = false;
+    this.ghostBike.group.visible = false;
     this.contactShadowMesh.visible = false;
     this.particles.mesh.visible = false;
     this.waterBasin.setReflectorVisible(false);
@@ -642,6 +666,7 @@ export class SceneManager {
     if (this.quality === 'high') {
       const nextEnv = writeTarget.texture;
       this.bikeMesh.setEnvironmentMap(nextEnv);
+      this.ghostBike.setEnvironmentMap(nextEnv);
       for (const mat of this.wetRoadMaterials) {
         mat.envMap = nextEnv;
       }
@@ -649,6 +674,7 @@ export class SceneManager {
 
     this.waterBasin.setReflectorVisible(prevReflVis);
     this.bikeMesh.group.visible = prevBikeVis;
+    this.ghostBike.group.visible = prevGhostVis;
     this.contactShadowMesh.visible = prevContactVis;
     this.particles.mesh.visible = prevParticlesVis;
     this.renderer.shadowMap.autoUpdate = prevShadowAuto;
@@ -660,6 +686,10 @@ export class SceneManager {
   }
 
   private trackCloned(set: PBRTextureSet): PBRTextureSet {
+    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+    set.map.anisotropy = maxAniso;
+    set.normalMap.anisotropy = maxAniso;
+    set.roughnessMap.anisotropy = maxAniso;
     this.clonedTextures.push(set.map, set.normalMap, set.roughnessMap);
     return set;
   }
@@ -1017,6 +1047,10 @@ export class SceneManager {
     this.camera.lookAt(this.cameraTarget);
   }
 
+  resetRival(): void {
+    this.ghostBike.reset();
+  }
+
   render(
     interpPos: THREE.Vector3,
     interpQuat: THREE.Quaternion,
@@ -1024,7 +1058,9 @@ export class SceneManager {
     checkpointState: CheckpointState,
     frameDt: number,
     throttle = 0,
-    ghostPose: InterpolatedGhostPose | null = null,
+    raceState: RaceState = 'TITLE',
+    paused = false,
+    countdownDisplay: string | null = null,
   ): void {
     this.elapsed += frameDt;
     this.lightShaftsMat.uniforms.uTime.value = this.elapsed;
@@ -1035,8 +1071,9 @@ export class SceneManager {
 
     const isHigh = this.quality === 'high';
     this.bikeMesh.update(interpPos, interpQuat, bikeState, throttle, this.elapsed, isHigh);
-    this.ghostBike.update(ghostPose);
+    this.ghostBike.update(raceState, paused, frameDt, this.elapsed, isHigh, countdownDisplay);
     this.particles.update(frameDt);
+    this.roadsideProps.update(this.elapsed);
     this.updateContactAO(bikeState);
     this.updateCheckpointVisuals(checkpointState.index);
 
@@ -1120,7 +1157,7 @@ export class SceneManager {
     if (!parent) return;
     const width = Math.max(parent.clientWidth, 1);
     const height = Math.max(parent.clientHeight, 1);
-    const pr = Math.min(window.devicePixelRatio, 2);
+    const pr = Math.min(window.devicePixelRatio || 1, 2);
 
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
@@ -1128,7 +1165,7 @@ export class SceneManager {
     this.renderer.setSize(width, height);
     this.composer.setPixelRatio(pr);
     this.composer.setSize(width, height);
-    this.bloomPass.resolution.set(width, height);
+    this.bloomPass.setSize(width, height);
     this.waterBasin.resize(width, height);
     this.csm.updateFrustums();
   };

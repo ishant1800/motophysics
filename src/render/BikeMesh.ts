@@ -716,6 +716,8 @@ interface ThrusterFlame {
   inner: THREE.Mesh;
 }
 
+export type BikeLivery = 'player' | 'rival';
+
 export class BikeMesh {
   readonly group = new THREE.Group();
   readonly exhaustAnchorLocal = new THREE.Vector3(
@@ -771,14 +773,18 @@ export class BikeMesh {
     sunDir: THREE.Vector3,
     setupShadowMaterial: (mat: THREE.MeshStandardMaterial) => void,
     theme: SceneTheme = 'neon',
+    livery: BikeLivery = 'player',
   ) {
     this.theme = theme;
     const cfg = BIKE_CONFIG;
     const isNeon = theme === 'neon';
+    const isRival = livery === 'rival';
 
-    // === STAGE 2: Clearcoat metallic flake armor + theme palettes (NO transmission) ===
+    // === Clearcoat metallic flake armor + theme/livery palettes (NO transmission) ===
     const darkFrameMat = new THREE.MeshStandardMaterial({
-      color: isNeon ? 0x101522 : 0x222936,
+      color: isRival
+        ? (isNeon ? 0x121318 : 0x181c24)
+        : (isNeon ? 0x101522 : 0x222936),
       normalMap: textures.metal.normalMap,
       normalScale: new THREE.Vector2(0.28, 0.28),
       roughnessMap: textures.metal.roughnessMap,
@@ -788,59 +794,81 @@ export class BikeMesh {
     });
     setupShadowMaterial(darkFrameMat);
     applySurfaceShader(darkFrameMat, sunDir, {
-      rimTintHex: isNeon ? 0x00f0ff : 0xbadcff,
+      rimTintHex: isRival
+        ? (isNeon ? 0xff1f4b : 0x3b82f6)
+        : (isNeon ? 0x00f0ff : 0xbadcff),
       rimStrength: isNeon ? 0.95 : 0.45,
       rimPower: isNeon ? 2.2 : 2.7,
     });
 
-    // Painted monocoque body shell (carbon-obsidian in neon, racing pearl white in day)
+    // Painted monocoque body shell
+    // Player: carbon-obsidian (neon) / pearl white (day)
+    // Rival:  matte gunmetal/graphite (neon) / dark charcoal-obsidian (day)
     const bodySlateMat = new THREE.MeshPhysicalMaterial({
-      color: isNeon ? 0x182136 : 0xf1f5f9,
-      roughness: isNeon ? 0.24 : 0.24,
-      metalness: isNeon ? 0.62 : 0.18,
-      clearcoat: 1.0,
-      clearcoatRoughness: 0.08,
+      color: isRival
+        ? (isNeon ? 0x252830 : 0x1f2633)
+        : (isNeon ? 0x182136 : 0xf1f5f9),
+      roughness: isRival ? (isNeon ? 0.42 : 0.3) : 0.24,
+      metalness: isRival ? (isNeon ? 0.58 : 0.48) : (isNeon ? 0.62 : 0.18),
+      clearcoat: isRival && isNeon ? 0.72 : 1.0,
+      clearcoatRoughness: isRival && isNeon ? 0.18 : 0.08,
       clearcoatNormalMap: textures.flakeNormal,
       clearcoatNormalScale: new THREE.Vector2(0.28, 0.28),
       envMapIntensity: isNeon ? 1.65 : 1.35,
     });
     setupShadowMaterial(bodySlateMat);
     applySurfaceShader(bodySlateMat, sunDir, {
-      sssTintHex: isNeon ? 0x00e5ff : 0xfff3dc,
-      sssStrength: isNeon ? 0.22 : 0.42,
-      rimTintHex: isNeon ? 0x00f0ff : 0xe0f2fe,
+      sssTintHex: isRival
+        ? (isNeon ? 0xff1f4b : 0x3b82f6)
+        : (isNeon ? 0x00e5ff : 0xfff3dc),
+      sssStrength: isNeon ? 0.22 : (isRival ? 0.26 : 0.42),
+      rimTintHex: isRival
+        ? (isNeon ? 0xff1f4b : 0x60a5fa)
+        : (isNeon ? 0x00f0ff : 0xe0f2fe),
       rimStrength: isNeon ? 1.35 : 0.7,
       rimPower: isNeon ? 2.1 : 2.4,
     });
 
-    // Layered beveled armor plates (gunmetal carbon in neon, brushed titanium in day)
+    // Layered beveled armor plates
+    // Player: gunmetal carbon (neon) / brushed titanium (day)
+    // Rival:  dark graphite (neon) / dark slate gunmetal (day)
     const armorPlateMat = new THREE.MeshPhysicalMaterial({
-      color: isNeon ? 0x2c3954 : 0xcbd5e1,
-      roughness: isNeon ? 0.25 : 0.26,
-      metalness: isNeon ? 0.72 : 0.52,
-      clearcoat: 1.0,
-      clearcoatRoughness: 0.09,
+      color: isRival
+        ? (isNeon ? 0x393e4a : 0x343d4e)
+        : (isNeon ? 0x2c3954 : 0xcbd5e1),
+      roughness: isRival ? (isNeon ? 0.36 : 0.28) : (isNeon ? 0.25 : 0.26),
+      metalness: isRival ? (isNeon ? 0.64 : 0.56) : (isNeon ? 0.72 : 0.52),
+      clearcoat: isRival && isNeon ? 0.8 : 1.0,
+      clearcoatRoughness: isRival && isNeon ? 0.16 : 0.09,
       clearcoatNormalMap: textures.flakeNormal,
       clearcoatNormalScale: new THREE.Vector2(0.26, 0.26),
       envMapIntensity: isNeon ? 1.75 : 1.45,
     });
     setupShadowMaterial(armorPlateMat);
     applySurfaceShader(armorPlateMat, sunDir, {
-      sssTintHex: isNeon ? 0xff2a9d : 0xffa65c,
+      sssTintHex: isRival
+        ? (isNeon ? 0xff0066 : 0xe11d48)
+        : (isNeon ? 0xff2a9d : 0xffa65c),
       sssStrength: isNeon ? 0.22 : 0.35,
-      rimTintHex: isNeon ? 0xff2a9d : 0xffe8c2,
+      rimTintHex: isRival
+        ? (isNeon ? 0xff3b6e : 0xf43f5e)
+        : (isNeon ? 0xff2a9d : 0xffe8c2),
       rimStrength: isNeon ? 1.25 : 0.65,
       rimPower: isNeon ? 2.05 : 2.4,
     });
 
     const suitMat = new THREE.MeshStandardMaterial({
-      color: isNeon ? 0x182032 : 0x334155,
+      color: isRival
+        ? (isNeon ? 0x1a1c22 : 0x1b202b)
+        : (isNeon ? 0x182032 : 0x334155),
       roughness: isNeon ? 0.54 : 0.64,
       metalness: isNeon ? 0.24 : 0.08,
     });
     setupShadowMaterial(suitMat);
     applySurfaceShader(suitMat, sunDir, {
-      rimTintHex: isNeon ? 0x00f0ff : 0xbae6fd,
+      rimTintHex: isRival
+        ? (isNeon ? 0xff1f4b : 0x60a5fa)
+        : (isNeon ? 0x00f0ff : 0xbae6fd),
       rimStrength: isNeon ? 1.15 : 0.65,
       rimPower: isNeon ? 2.0 : 2.4,
     });
@@ -853,9 +881,15 @@ export class BikeMesh {
     setupShadowMaterial(tireMat);
 
     const visorMat = new THREE.MeshStandardMaterial({
-      color: isNeon ? 0x00e5ff : 0x0f172a,
-      emissive: new THREE.Color(isNeon ? 0x00f0ff : 0x000000),
-      emissiveIntensity: isNeon ? 1.9 : 0.0,
+      color: isRival
+        ? (isNeon ? 0xff1f4b : 0x0f172a)
+        : (isNeon ? 0x00e5ff : 0x0f172a),
+      emissive: new THREE.Color(
+        isRival
+          ? (isNeon ? 0xff1142 : 0x2563eb)
+          : (isNeon ? 0x00f0ff : 0x000000),
+      ),
+      emissiveIntensity: isNeon ? 1.9 : (isRival ? 0.35 : 0.0),
       roughness: 0.08,
       metalness: 0.92,
       envMapIntensity: 1.55,
@@ -875,41 +909,67 @@ export class BikeMesh {
     });
     setupShadowMaterial(nozzleMat);
 
-    // Primary emissive light piping (electric cyan in neon, burnt-orange/amber in day)
+    // Primary emissive light piping
+    // Player: electric cyan (neon) / burnt-orange (day)
+    // Rival:  crimson-red/magenta (neon) / crimson (day)
     this.primaryEmissiveMat = new THREE.MeshStandardMaterial({
-      color: isNeon ? 0x00f0ff : 0xff7a18,
-      emissive: new THREE.Color(isNeon ? 0x00f0ff : 0xf97316),
+      color: isRival
+        ? (isNeon ? 0xff1f4b : 0xe11d48)
+        : (isNeon ? 0x00f0ff : 0xff7a18),
+      emissive: new THREE.Color(
+        isRival
+          ? (isNeon ? 0xff1142 : 0xe11d48)
+          : (isNeon ? 0x00f0ff : 0xf97316),
+      ),
       emissiveIntensity: isNeon ? 1.48 : 1.1,
       roughness: 0.18,
       metalness: 0.1,
       toneMapped: !isNeon,
     });
 
-    // Secondary emissive piping & taillights (neon red-orange in neon, deep amber in day)
+    // Secondary emissive piping & taillights
+    // Player: neon red-orange (neon) / deep amber (day)
+    // Rival:  hot magenta (neon) / electric blue (day)
     this.secondaryEmissiveMat = new THREE.MeshStandardMaterial({
-      color: isNeon ? 0xff4800 : 0xea580c,
-      emissive: new THREE.Color(isNeon ? 0xff3b00 : 0xea580c),
+      color: isRival
+        ? (isNeon ? 0xff0099 : 0x2563eb)
+        : (isNeon ? 0xff4800 : 0xea580c),
+      emissive: new THREE.Color(
+        isRival
+          ? (isNeon ? 0xff0080 : 0x3b82f6)
+          : (isNeon ? 0xff3b00 : 0xea580c),
+      ),
       emissiveIntensity: isNeon ? 1.75 : 1.25,
       roughness: 0.2,
       metalness: 0.1,
       toneMapped: !isNeon,
     });
 
-    // Asymmetric wheel spin marks (crisp luminous cyan/amber for unmistakable spin readout)
+    // Asymmetric wheel spin marks
     this.spinMarkMat = new THREE.MeshStandardMaterial({
-      color: isNeon ? 0x67e8f9 : 0xfb923c,
-      emissive: new THREE.Color(isNeon ? 0x00e5ff : 0xf97316),
+      color: isRival
+        ? (isNeon ? 0xff4d73 : 0x60a5fa)
+        : (isNeon ? 0x67e8f9 : 0xfb923c),
+      emissive: new THREE.Color(
+        isRival
+          ? (isNeon ? 0xff1f4b : 0x2563eb)
+          : (isNeon ? 0x00e5ff : 0xf97316),
+      ),
       emissiveIntensity: isNeon ? 1.08 : 0.45,
       roughness: 0.35,
       metalness: 0.2,
       toneMapped: !isNeon,
     });
 
-    // Compact twin plasma thruster flame materials (sized tight to protect chase-cam sightlines)
+    // Compact twin plasma thruster flame materials
     this.thrusterOuterMat = new THREE.MeshBasicMaterial({
-      color: isNeon
-        ? new THREE.Color().setRGB(0.0, 1.45, 2.05)
-        : new THREE.Color().setRGB(1.9, 0.78, 0.12),
+      color: isRival
+        ? (isNeon
+            ? new THREE.Color().setRGB(2.05, 0.12, 0.48)
+            : new THREE.Color().setRGB(0.28, 0.85, 2.15))
+        : (isNeon
+            ? new THREE.Color().setRGB(0.0, 1.45, 2.05)
+            : new THREE.Color().setRGB(1.9, 0.78, 0.12)),
       transparent: true,
       opacity: isNeon ? 0.68 : 0.42,
       blending: THREE.AdditiveBlending,
@@ -918,9 +978,13 @@ export class BikeMesh {
       toneMapped: !isNeon,
     });
     this.thrusterInnerMat = new THREE.MeshBasicMaterial({
-      color: isNeon
-        ? new THREE.Color().setRGB(2.2, 0.85, 0.15)
-        : new THREE.Color().setRGB(2.4, 1.35, 0.42),
+      color: isRival
+        ? (isNeon
+            ? new THREE.Color().setRGB(2.4, 0.55, 0.72)
+            : new THREE.Color().setRGB(2.2, 0.38, 0.58))
+        : (isNeon
+            ? new THREE.Color().setRGB(2.2, 0.85, 0.15)
+            : new THREE.Color().setRGB(2.4, 1.35, 0.42)),
       transparent: true,
       opacity: isNeon ? 0.86 : 0.62,
       blending: THREE.AdditiveBlending,

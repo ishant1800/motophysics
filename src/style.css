@@ -533,19 +533,30 @@ canvas {
 .hud-overlay {
   position: fixed;
   inset: 0;
+  z-index: 20;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 16px;
   pointer-events: none;
+  visibility: hidden;
   opacity: 0;
-  transition: opacity 180ms ease;
+  transition: opacity 180ms ease, visibility 0ms linear 180ms;
 }
 
 .hud-overlay[data-visible='true'] {
   opacity: 1;
+  visibility: visible;
   pointer-events: auto;
   background: rgba(5, 8, 22, 0.42);
+  transition: opacity 180ms ease, visibility 0ms linear 0ms;
+}
+
+/* Guarantee hidden overlays and ALL descendants (even buttons with pointer-events: auto) never intercept clicks */
+.hud-overlay[data-visible='false'],
+.hud-overlay[data-visible='false'] * {
+  pointer-events: none !important;
+  visibility: hidden !important;
 }
 
 .hud-modal {

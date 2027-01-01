@@ -44,17 +44,17 @@ const HEAT_HAZE_SHADER = {
       vec2 scaled = vec2(offset.x * uAspect * 1.4, offset.y * 0.9);
       float dist = length(scaled);
 
-      // Early exit outside small localized heat plume mask directly behind exhaust
-      if (dist > 0.14 || uIntensity < 0.01) {
+      // Tight localized heat plume strictly behind the exhaust nozzle (zero blur on road ahead)
+      if (dist > 0.075 || uIntensity < 0.01) {
         gl_FragColor = texture2D(tDiffuse, vUv);
         return;
       }
 
-      float mask = pow(clamp(1.0 - dist / 0.14, 0.0, 1.0), 1.8);
+      float mask = pow(clamp(1.0 - dist / 0.075, 0.0, 1.0), 2.2);
       vec2 nUv = vUv * vec2(32.0, 22.0) - vec2(0.0, uTime * 5.2);
       float n1 = noise(nUv) - 0.5;
       float n2 = noise(nUv * 2.1 + vec2(3.1, -uTime * 3.8)) - 0.5;
-      vec2 distort = vec2(n1 + n2 * 0.5, n2 - n1 * 0.4) * (0.0055 * mask * uIntensity);
+      vec2 distort = vec2(n1 + n2 * 0.5, n2 - n1 * 0.4) * (0.0022 * mask * uIntensity);
 
       gl_FragColor = texture2D(tDiffuse, clamp(vUv + distort, 0.0, 1.0));
     }
@@ -83,9 +83,9 @@ export class HeatHazePass {
     aspect: number,
   ): void {
     if (!this.pass.enabled) return;
-    // Fade intensity smoothly: 1.0 at idle -> 0.15 at top speed
+    // Fade intensity smoothly: 0.75 at idle -> 0.10 at top speed
     const speedNorm = Math.min(Math.max(speedMs / 24, 0), 1);
-    const intensity = 1.0 - 0.85 * speedNorm;
+    const intensity = (1.0 - 0.86 * speedNorm) * 0.75;
     const onScreen =
       exhaustScreenUv.x > -0.1 &&
       exhaustScreenUv.x < 1.1 &&

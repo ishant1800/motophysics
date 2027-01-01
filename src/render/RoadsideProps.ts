@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { TerrainData } from '../physics/TerrainBuilder.ts';
 import type { ProceduralTextureLibrary } from './ProceduralTextures.ts';
 import type { SceneTheme } from './Theme.ts';
@@ -101,6 +102,460 @@ function buildInstancedMesh(
   return mesh;
 }
 
+function normalizeAndMerge(geos: THREE.BufferGeometry[], keepUv: boolean): THREE.BufferGeometry {
+  const normalized = geos.map((raw) => {
+    const g = raw.index ? raw.toNonIndexed() : raw.clone();
+    if (!g.attributes.normal) g.computeVertexNormals();
+    if (keepUv && !g.attributes.uv) {
+      const count = g.attributes.position.count;
+      g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(count * 2), 2));
+    }
+    for (const key of Object.keys(g.attributes)) {
+      if (key !== 'position' && key !== 'normal' && !(keepUv && key === 'uv')) {
+        g.deleteAttribute(key);
+      }
+    }
+    raw.dispose();
+    return g;
+  });
+  const merged = mergeGeometries(normalized, false);
+  for (const g of normalized) g.dispose();
+  if (!merged) {
+    throw new Error('Failed to merge RoadsideProps geometries');
+  }
+  return merged;
+}
+
+/** Creates a box with world-scaled planar UVs matching width/height so facades don't stretch on tiers. */
+function makeFacadeBox(
+  w: number,
+  h: number,
+  d: number,
+  x: number,
+  y: number,
+  z: number,
+  uvScaleX = 1.0,
+  uvScaleY = 2.0,
+): THREE.BufferGeometry {
+  const g = new THREE.BoxGeometry(w, h, d);
+  const uv = g.attributes.uv as THREE.BufferAttribute;
+  const nrm = g.attributes.normal as THREE.BufferAttribute;
+  for (let i = 0; i < uv.count; i++) {
+    const ax = Math.abs(nrm.getX(i));
+    const ay = Math.abs(nrm.getY(i));
+    const u = uv.getX(i);
+    const v = uv.getY(i);
+    if (ay > 0.5) {
+      uv.setXY(i, u * w * 0.2, v * d * 0.2);
+    } else if (ax > 0.5) {
+      uv.setXY(i, u * d * uvScaleX, v * h * uvScaleY);
+    } else {
+      uv.setXY(i, u * w * uvScaleX, v * h * uvScaleY);
+    }
+  }
+  g.translate(x, y, z);
+  return g;
+}
+
+function makeStructBox(
+  w: number,
+  h: number,
+  d: number,
+  x: number,
+  y: number,
+  z: number,
+): THREE.BufferGeometry {
+  const g = new THREE.BoxGeometry(w, h, d);
+  g.translate(x, y, z);
+  return g;
+}
+
+interface FacadeTextureSet {
+  map: THREE.Texture;
+  roughnessMap: THREE.Texture;
+  emissiveMap: THREE.Texture;
+  bumpMap: THREE.Texture;
+}
+
+type FacadeKind = 'glass' | 'brutalist' | 'mixed';
+
+function makeFallbackTextureSet(): FacadeTextureSet {
+  const mk = (): THREE.DataTexture => {
+    const t = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1);
+    t.needsUpdate = true;
+    return t;
+  };
+  return { map: mk(), roughnessMap: mk(), emissiveMap: mk(), bumpMap: mk() };
+}
+
+/**
+ * Generates high-resolution 512×512 synchronized procedural facade textures
+ * (albedo map, roughnessMap, emissiveMap with naturally clustered floors, and bumpMap).
+ */
+function buildFacadeTextureSet(
+  kind: FacadeKind,
+  theme: SceneTheme,
+  seedOffset: number,
+): FacadeTextureSet {
+  if (typeof document === 'undefined') {
+    return makeFallbackTextureSet();
+  }
+
+  const isNeon = theme === 'neon';
+  const size = 512;
+  const makeCanvas = (): [HTMLCanvasElement, CanvasRenderingContext2D] => {
+    const c = document.createElement('canvas');
+    c.width = size;
+    c.height = size;
+    const ctx = c.getContext('2d')!;
+    return [c, ctx];
+  };
+
+  const [albedoC, aCtx] = makeCanvas();
+  const [roughC, rCtx] = makeCanvas();
+  const [emitC, eCtx] = makeCanvas();
+  const [bumpC, bCtx] = makeCanvas();
+
+  let s = 100 + seedOffset * 97;
+  const rand = (): number => pseudoRand(s++);
+
+  // Base fill per architectural style & theme
+  if (kind === 'glass') {
+    aCtx.fillStyle = isNeon ? '#101829' : '#647d96';
+    rCtx.fillStyle = '#404040'; // glossy glass default
+    bCtx.fillStyle = '#454545'; // recessed panes
+  } else if (kind === 'brutalist') {
+    aCtx.fillStyle = isNeon ? '#181c28' : '#8b8d90';
+    rCtx.fillStyle = '#d2d2d2'; // matte concrete
+    bCtx.fillStyle = '#d8d8d8'; // raised concrete piers
+  } else {
+    aCtx.fillStyle = isNeon ? '#171828' : '#a8a196';
+    rCtx.fillStyle = '#b4b4b4';
+    bCtx.fillStyle = '#b8b8b8';
+  }
+  aCtx.fillRect(0, 0, size, size);
+  rCtx.fillRect(0, 0, size, size);
+  eCtx.fillStyle = '#000000';
+  eCtx.fillRect(0, 0, size, size);
+  bCtx.fillRect(0, 0, size, size);
+
+  const floors = kind === 'brutalist' ? 14 : kind === 'mixed' ? 16 : 20;
+  const cols = kind === 'brutalist' ? 8 : kind === 'mixed' ? 12 : 14;
+  const floorH = size / floors;
+  const colW = size / cols;
+
+  // Natural office floor occupancy clusters (avoid uniform checkerboard noise!)
+  const floorActivity: number[] = [];
+  let clusterState = rand();
+  for (let f = 0; f < floors; f++) {
+    if (rand() < 0.35) clusterState = rand();
+    // Occasional dark unoccupied / mechanical floor bands
+    const isDarkFloor = f % 9 === 4;
+    floorActivity.push(isDarkFloor ? 0.03 : clusterState < 0.32 ? 0.06 : clusterState > 0.72 ? 0.62 : 0.28);
+  }
+
+  for (let f = 0; f < floors; f++) {
+    const y = f * floorH;
+    const isLobbyBand = f === floors - 1;
+    const spandrelH = kind === 'glass' ? floorH * 0.24 : kind === 'brutalist' ? floorH * 0.32 : floorH * 0.36;
+    const winH = floorH - spandrelH;
+    const activity = isLobbyBand ? 0.72 : floorActivity[f];
+
+    // Subtle floor-band weathering / spandrel shading
+    if (kind === 'glass') {
+      const shade = isNeon ? 20 + Math.floor(rand() * 14) : 70 + Math.floor(rand() * 20);
+      aCtx.fillStyle = isNeon ? `rgb(${shade - 6},${shade},${shade + 18})` : `rgb(${shade},${shade + 18},${shade + 32})`;
+      aCtx.fillRect(0, y, size, spandrelH);
+      rCtx.fillStyle = '#929292';
+      rCtx.fillRect(0, y, size, spandrelH);
+      bCtx.fillStyle = '#b4b4b4';
+      bCtx.fillRect(0, y, size, spandrelH);
+    } else if (kind === 'brutalist') {
+      const tone = isNeon ? 28 + Math.floor(rand() * 14) : 132 + Math.floor(rand() * 24);
+      aCtx.fillStyle = isNeon ? `rgb(${tone - 2},${tone},${tone + 12})` : `rgb(${tone},${tone - 1},${tone - 4})`;
+      aCtx.fillRect(0, y, size, spandrelH);
+      bCtx.fillStyle = '#eaeaea';
+      bCtx.fillRect(0, y, size, spandrelH);
+    } else {
+      const tone = isNeon ? 24 + Math.floor(rand() * 14) : 168 + Math.floor(rand() * 26);
+      aCtx.fillStyle = isNeon ? `rgb(${tone - 2},${tone},${tone + 14})` : `rgb(${tone},${tone - 7},${tone - 18})`;
+      aCtx.fillRect(0, y, size, spandrelH);
+      bCtx.fillStyle = '#d4d4d4';
+      bCtx.fillRect(0, y, size, spandrelH);
+    }
+
+    // Horizontal architectural streak / shadow under spandrel overhang
+    aCtx.fillStyle = 'rgba(0,0,0,0.22)';
+    aCtx.fillRect(0, y + spandrelH, size, 2);
+
+    // Subtle contiguous suite lighting runs along each floor
+    let suiteLit = false;
+    let suiteColor = '#ffd59a';
+    let suiteLen = 0;
+
+    for (let c = 0; c < cols; c++) {
+      const x = c * colW;
+      const mullionW = kind === 'glass' ? 3 : kind === 'brutalist' ? colW * 0.28 : 4;
+      const winX = x + mullionW * 0.5;
+      const winW = colW - mullionW;
+      const winY = y + spandrelH;
+
+      // Update suite lighting cluster
+      if (suiteLen <= 0) {
+        suiteLen = 1 + Math.floor(rand() * 4);
+        suiteLit = rand() < activity;
+        const pick = rand();
+        if (isNeon) {
+          if (isLobbyBand) suiteColor = pick < 0.7 ? '#ffe2b0' : '#9eeeff';
+          else if (pick < 0.44) suiteColor = '#ffcf8a'; // warm tungsten office
+          else if (pick < 0.76) suiteColor = '#dce8ff'; // cool white office
+          else if (pick < 0.89) suiteColor = '#ffad66'; // amber interior
+          else if (pick < 0.96) suiteColor = '#3de8ff'; // sparse cyan tech suite
+          else suiteColor = '#ff5eb8';                  // very sparse magenta suite
+        } else {
+          suiteColor = pick < 0.75 ? '#fff1d6' : '#d8eeff';
+        }
+      }
+      suiteLen--;
+
+      // Unlit glass pane tint & reflectivity variation
+      const vTint = rand();
+      if (kind === 'glass') {
+        const rBase = isNeon ? 14 : 62;
+        const gBase = isNeon ? 24 : 96;
+        const bBase = isNeon ? 46 : 126;
+        const d = Math.floor((vTint - 0.5) * 26);
+        aCtx.fillStyle = `rgb(${Math.max(0, rBase + d)},${Math.max(0, gBase + d)},${Math.max(0, bBase + d + 10)})`;
+        aCtx.fillRect(winX, winY, winW, winH);
+        const rVal = 24 + Math.floor(rand() * 34);
+        rCtx.fillStyle = `rgb(${rVal},${rVal},${rVal})`;
+        rCtx.fillRect(winX, winY, winW, winH);
+        bCtx.fillStyle = '#303030';
+        bCtx.fillRect(winX, winY, winW, winH);
+      } else {
+        const d = Math.floor((vTint - 0.5) * 20);
+        aCtx.fillStyle = isNeon
+          ? `rgb(${12 + d},${18 + d},${32 + d})`
+          : `rgb(${48 + d},${68 + d},${88 + d})`;
+        aCtx.fillRect(winX, winY, winW, winH);
+        rCtx.fillStyle = '#3a3a3a';
+        rCtx.fillRect(winX, winY, winW, winH);
+        bCtx.fillStyle = '#242424';
+        bCtx.fillRect(winX, winY, winW, winH);
+      }
+
+      // Vertical mullions / concrete piers raised in bumpMap
+      if (kind !== 'glass' || c % 2 === 0) {
+        bCtx.fillStyle = kind === 'brutalist' ? '#efefef' : '#969696';
+        bCtx.fillRect(x, y, mullionW * 0.5, floorH);
+        bCtx.fillRect(x + colW - mullionW * 0.5, y, mullionW * 0.5, floorH);
+        rCtx.fillStyle = kind === 'brutalist' ? '#d8d8d8' : '#787878';
+        rCtx.fillRect(x, y, mullionW * 0.5, floorH);
+      }
+
+      // Interior room silhouettes & blinds variation on lit panes
+      if (suiteLit) {
+        const dim = isNeon ? (0.45 + rand() * 0.52) : (0.14 + rand() * 0.16);
+        eCtx.save();
+        eCtx.globalAlpha = dim;
+        eCtx.fillStyle = suiteColor;
+        // Partial blinds coverage at top of window
+        const blindFrac = rand() < 0.35 ? 0.25 + rand() * 0.35 : 0;
+        const topOffset = blindFrac * winH;
+        eCtx.fillRect(winX + 1, winY + topOffset + 1, winW - 2, winH - topOffset - 2);
+        // Subtle interior ceiling fixture / partition silhouette
+        if (rand() < 0.48) {
+          eCtx.fillStyle = '#000000';
+          eCtx.globalAlpha = 0.28;
+          eCtx.fillRect(winX + winW * 0.22, winY + winH * 0.58, winW * 0.56, winH * 0.42);
+        }
+        eCtx.restore();
+
+        // Subtle warm bounce on albedo too so Day windows show depth
+        aCtx.save();
+        aCtx.globalAlpha = isNeon ? 0.22 : 0.12;
+        aCtx.fillStyle = suiteColor;
+        aCtx.fillRect(winX + 1, winY + 1, winW - 2, winH - 2);
+        aCtx.restore();
+      }
+    }
+  }
+
+  // Subtle vertical concrete/glass weathering pass
+  for (let i = 0; i < 40; i++) {
+    const sx = rand() * size;
+    const sw = 2 + rand() * 8;
+    aCtx.fillStyle = rand() < 0.5 ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.03)';
+    aCtx.fillRect(sx, 0, sw, size);
+  }
+
+  const wrap = (canvas: HTMLCanvasElement, isColor: boolean): THREE.CanvasTexture => {
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.anisotropy = 4;
+    tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  };
+
+  return {
+    map: wrap(albedoC, true),
+    roughnessMap: wrap(roughC, false),
+    emissiveMap: wrap(emitC, true),
+    bumpMap: wrap(bumpC, false),
+  };
+}
+
+interface BuildingArchetype {
+  facadeGeo: THREE.BufferGeometry;
+  structGeo: THREE.BufferGeometry;
+  crownGeo: THREE.BufferGeometry;
+  beaconHeight: number;
+  facadeKind: FacadeKind;
+}
+
+/**
+ * Normalized unit building archetypes: footprint ~1×1 centered on XZ, height spans y ∈ [0, 1].
+ * Scaled cleanly per-instance in `buildSkyline`.
+ */
+function createBuildingArchetypes(): BuildingArchetype[] {
+  // Archetype 0: Stepped Setback Tower (podium + 3 setback tiers + mechanical bands + spire + HVAC)
+  {
+    const f: THREE.BufferGeometry[] = [
+      makeFacadeBox(1.06, 0.14, 1.06, 0, 0.07, 0, 1.0, 1.6),
+      makeFacadeBox(0.92, 0.36, 0.92, 0, 0.32, 0, 1.0, 1.8),
+      makeFacadeBox(0.74, 0.25, 0.74, 0, 0.655, 0, 1.0, 1.8),
+      makeFacadeBox(0.54, 0.16, 0.54, 0, 0.88, 0, 1.0, 1.8),
+    ];
+    const st: THREE.BufferGeometry[] = [
+      // Recessed dark mechanical floor louver bands
+      makeStructBox(0.88, 0.036, 0.88, 0, 0.51, 0),
+      makeStructBox(0.70, 0.032, 0.70, 0, 0.79, 0),
+      // Parapet cornices
+      makeStructBox(1.10, 0.018, 1.10, 0, 0.145, 0),
+      makeStructBox(0.95, 0.016, 0.95, 0, 0.50, 0),
+      makeStructBox(0.77, 0.016, 0.77, 0, 0.78, 0),
+      // Rooftop elevator penthouse, twin HVAC boxes, and spire mast
+      makeStructBox(0.26, 0.06, 0.24, 0.06, 0.99, -0.05),
+      makeStructBox(0.14, 0.035, 0.14, -0.15, 0.975, 0.12),
+      makeStructBox(0.12, 0.03, 0.12, -0.15, 0.972, -0.10),
+      makeStructBox(0.04, 0.14, 0.04, 0.06, 1.09, -0.05),
+    ];
+    const cr: THREE.BufferGeometry[] = [
+      makeStructBox(0.57, 0.016, 0.57, 0, 0.96, 0),
+      makeStructBox(0.77, 0.012, 0.77, 0, 0.788, 0),
+    ];
+    var arch0: BuildingArchetype = {
+      facadeGeo: normalizeAndMerge(f, true),
+      structGeo: normalizeAndMerge(st, false),
+      crownGeo: normalizeAndMerge(cr, false),
+      beaconHeight: 1.165,
+      facadeKind: 'mixed',
+    };
+  }
+
+  // Archetype 1: Glass-Curtain Slab with Cantilevered Podium & 2 Mechanical Louver Bands
+  {
+    const f: THREE.BufferGeometry[] = [
+      makeFacadeBox(1.12, 0.12, 0.98, 0, 0.06, 0.04, 1.0, 1.5),
+      makeFacadeBox(0.96, 0.30, 0.68, 0, 0.27, 0, 1.0, 2.0),
+      makeFacadeBox(0.96, 0.26, 0.68, 0, 0.59, 0, 1.0, 2.0),
+      makeFacadeBox(0.96, 0.21, 0.68, 0, 0.865, 0, 1.0, 2.0),
+    ];
+    const st: THREE.BufferGeometry[] = [
+      makeStructBox(0.92, 0.04, 0.64, 0, 0.44, 0),
+      makeStructBox(0.92, 0.04, 0.64, 0, 0.74, 0),
+      // Cantilevered podium canopy ledge
+      makeStructBox(1.16, 0.02, 1.04, 0, 0.125, 0.05),
+      // Rooftop mechanical screen parapet + cooling stack + HVAC
+      makeStructBox(0.98, 0.035, 0.03, 0, 0.988, 0.33),
+      makeStructBox(0.98, 0.035, 0.03, 0, 0.988, -0.33),
+      makeStructBox(0.32, 0.06, 0.22, -0.18, 1.0, 0),
+      makeStructBox(0.16, 0.05, 0.16, 0.22, 0.995, 0.05),
+    ];
+    const cr: THREE.BufferGeometry[] = [
+      makeStructBox(0.99, 0.016, 0.71, 0, 0.972, 0),
+    ];
+    var arch1: BuildingArchetype = {
+      facadeGeo: normalizeAndMerge(f, true),
+      structGeo: normalizeAndMerge(st, false),
+      crownGeo: normalizeAndMerge(cr, false),
+      beaconHeight: 1.05,
+      facadeKind: 'glass',
+    };
+  }
+
+  // Archetype 2: Brutalist Tapered Tower with External Vertical Structural Fins & Water Tower
+  {
+    const f: THREE.BufferGeometry[] = [
+      makeFacadeBox(1.04, 0.13, 1.04, 0, 0.065, 0, 1.0, 1.5),
+      makeFacadeBox(0.86, 0.40, 0.86, 0, 0.33, 0, 1.0, 1.6),
+      makeFacadeBox(0.76, 0.36, 0.76, 0, 0.75, 0, 1.0, 1.6),
+    ];
+    const st: THREE.BufferGeometry[] = [
+      makeStructBox(0.82, 0.04, 0.82, 0, 0.55, 0),
+      makeStructBox(1.08, 0.02, 1.08, 0, 0.135, 0),
+      makeStructBox(0.82, 0.03, 0.82, 0, 0.94, 0),
+      // Rooftop cylindrical water tower + penthouse
+      makeStructBox(0.24, 0.055, 0.24, -0.14, 0.978, -0.12),
+    ];
+    const tank = new THREE.CylinderGeometry(0.10, 0.10, 0.08, 8);
+    tank.translate(0.18, 1.01, 0.14);
+    st.push(tank);
+    // Vertical brutalist structural fins on all 4 facades
+    for (const off of [-0.26, 0, 0.26]) {
+      st.push(makeStructBox(0.045, 0.40, 0.06, off, 0.33, 0.44));
+      st.push(makeStructBox(0.045, 0.40, 0.06, off, 0.33, -0.44));
+      st.push(makeStructBox(0.06, 0.40, 0.045, 0.44, 0.33, off));
+      st.push(makeStructBox(0.06, 0.40, 0.045, -0.44, 0.33, off));
+    }
+    const cr: THREE.BufferGeometry[] = [
+      makeStructBox(0.83, 0.014, 0.83, 0, 0.955, 0),
+    ];
+    var arch2: BuildingArchetype = {
+      facadeGeo: normalizeAndMerge(f, true),
+      structGeo: normalizeAndMerge(st, false),
+      crownGeo: normalizeAndMerge(cr, false),
+      beaconHeight: 1.07,
+      facadeKind: 'brutalist',
+    };
+  }
+
+  // Archetype 3: Twin-Core Corporate Tower with Atrium Podium & Upper Skybridge
+  {
+    const f: THREE.BufferGeometry[] = [
+      makeFacadeBox(1.14, 0.16, 0.92, 0, 0.08, 0, 1.0, 1.5),
+      makeFacadeBox(0.42, 0.78, 0.74, -0.3, 0.55, 0, 0.7, 2.0),
+      makeFacadeBox(0.42, 0.68, 0.74, 0.3, 0.5, 0, 0.7, 2.0),
+    ];
+    const st: THREE.BufferGeometry[] = [
+      // Recessed atrium podium cornice
+      makeStructBox(1.18, 0.022, 0.96, 0, 0.165, 0),
+      // Upper skybridge connecting twin shafts
+      makeStructBox(0.24, 0.07, 0.44, 0, 0.68, 0),
+      // Mechanical caps & antennae
+      makeStructBox(0.44, 0.025, 0.76, -0.3, 0.95, 0),
+      makeStructBox(0.44, 0.025, 0.76, 0.3, 0.85, 0),
+      makeStructBox(0.18, 0.045, 0.22, -0.3, 0.98, 0),
+      makeStructBox(0.035, 0.14, 0.035, -0.3, 1.07, 0),
+    ];
+    const cr: THREE.BufferGeometry[] = [
+      makeStructBox(0.46, 0.015, 0.78, -0.3, 0.962, 0),
+      makeStructBox(0.46, 0.015, 0.78, 0.3, 0.862, 0),
+    ];
+    var arch3: BuildingArchetype = {
+      facadeGeo: normalizeAndMerge(f, true),
+      structGeo: normalizeAndMerge(st, false),
+      crownGeo: normalizeAndMerge(cr, false),
+      beaconHeight: 1.145,
+      facadeKind: 'glass',
+    };
+  }
+
+  return [arch0, arch1, arch2, arch3];
+}
+
 const BILLBOARD_COPY = [
   { title: 'MOTOPHYSICS', sub: 'ZERO LIMITS', accent: '#00f0ff' },
   { title: 'APEX LAB', sub: 'SUSPENSION DYNAMICS', accent: '#ff2a9d' },
@@ -132,7 +587,6 @@ function generateBillboardPlacements(terrain: TerrainData): BillboardPlacement[]
     const topY = box.center.y + box.halfExtents.y;
     const halfW = box.halfExtents.x;
 
-    // Place a billboard roughly every 55m along solid deck spans
     for (let z = zMax - 22; z >= zMin + 18; z -= 56) {
       if (lastPlacedZ - z < 40) continue;
       lastPlacedZ = z;
@@ -154,8 +608,8 @@ function generateBillboardPlacements(terrain: TerrainData): BillboardPlacement[]
 }
 
 /**
- * Self-contained roadside environment props rendered via InstancedMesh batches
- * strictly outside physics colliders. Supports both `day` and `neon` themes.
+ * Self-contained roadside environment & multi-tiered skyline rendered via InstancedMesh batches
+ * strictly outside physics colliders. Supports both `neon` and `day` themes with dynamic level sizing.
  */
 export class RoadsideProps {
   readonly group = new THREE.Group();
@@ -163,6 +617,10 @@ export class RoadsideProps {
 
   private readonly geometries: THREE.BufferGeometry[] = [];
   private readonly ownedTextures: THREE.Texture[] = [];
+  private readonly facadeMaterials: THREE.MeshStandardMaterial[] = [];
+  private beaconMesh: THREE.InstancedMesh | null = null;
+  private beaconMat: THREE.MeshBasicMaterial | null = null;
+  private highQuality = true;
 
   constructor(
     terrain: TerrainData,
@@ -171,53 +629,90 @@ export class RoadsideProps {
     setupShadowMaterial: (mat: THREE.MeshStandardMaterial) => void,
     theme: SceneTheme = 'day',
   ) {
+    // Realistic multi-tiered architectural skyline in BOTH themes (grounded below water/decks)
+    this.buildSkyline(terrain, theme, setupShadowMaterial);
+
     if (theme === 'neon') {
-      this.buildNeonCity(terrain, textures, setupShadowMaterial);
+      this.buildNeonTrackside(terrain, textures, setupShadowMaterial);
     } else {
       this.buildDayProps(terrain, textures, sunDir, setupShadowMaterial);
     }
   }
 
-  private buildNeonCity(
+  private buildSkyline(
     terrain: TerrainData,
-    textures: ProceduralTextureLibrary,
+    theme: SceneTheme,
     setupShadowMaterial: (mat: THREE.MeshStandardMaterial) => void,
   ): void {
-    // 1. Batched cyberpunk skyscraper skyline flanking the entire track
-    const towerGeo = new THREE.BoxGeometry(1, 1, 1);
-    const roofTrimGeo = new THREE.BoxGeometry(1.03, 1.0, 1.03);
-    this.geometries.push(towerGeo, roofTrimGeo);
+    const isNeon = theme === 'neon';
 
-    const towerMat = new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      map: textures.buildingWindows.map,
-      emissive: new THREE.Color(0xffffff),
-      emissiveMap: textures.buildingWindows.emissiveMap,
-      emissiveIntensity: 0.62,
+    // Generate 3 distinct high-resolution procedural facade texture sets
+    const facades: Record<FacadeKind, FacadeTextureSet> = {
+      glass: buildFacadeTextureSet('glass', theme, 1),
+      brutalist: buildFacadeTextureSet('brutalist', theme, 2),
+      mixed: buildFacadeTextureSet('mixed', theme, 3),
+    };
+    for (const set of Object.values(facades)) {
+      this.ownedTextures.push(set.map, set.roughnessMap, set.emissiveMap, set.bumpMap);
+    }
+
+    const mkFacadeMat = (kind: FacadeKind): THREE.MeshStandardMaterial => {
+      const fSet = facades[kind];
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: fSet.map,
+        roughnessMap: fSet.roughnessMap,
+        emissive: new THREE.Color(0xffffff),
+        emissiveMap: fSet.emissiveMap,
+        emissiveIntensity: isNeon
+          ? (kind === 'glass' ? 0.72 : 0.65)
+          : (kind === 'glass' ? 0.08 : 0.05),
+        bumpMap: fSet.bumpMap,
+        bumpScale: kind === 'brutalist' ? 0.09 : 0.04,
+        roughness: kind === 'glass' ? 0.62 : 0.96,
+        metalness: kind === 'glass' ? (isNeon ? 0.72 : 0.52) : 0.14,
+      });
+      if (!isNeon) setupShadowMaterial(mat);
+      this.facadeMaterials.push(mat);
+      this.materials.push(mat);
+      return mat;
+    };
+
+    const facadeMats: Record<FacadeKind, THREE.MeshStandardMaterial> = {
+      glass: mkFacadeMat('glass'),
+      brutalist: mkFacadeMat('brutalist'),
+      mixed: mkFacadeMat('mixed'),
+    };
+
+    // Dark recessed mechanical bands, podium ledges, structural fins & rooftop greebles
+    const darkStructMat = new THREE.MeshStandardMaterial({
+      color: isNeon ? 0x161b28 : 0x4b5563,
+      roughness: isNeon ? 0.62 : 0.82,
+      metalness: isNeon ? 0.55 : 0.25,
+    });
+    if (!isNeon) setupShadowMaterial(darkStructMat);
+    this.materials.push(darkStructMat);
+
+    // Subtle architectural crown trims on hero towers (refined, not garish neon boxes)
+    const crownPrimaryMat = new THREE.MeshStandardMaterial({
+      color: isNeon ? 0x00d9f5 : 0xcbd5e1,
+      emissive: new THREE.Color(isNeon ? 0x00d9f5 : 0x000000),
+      emissiveIntensity: isNeon ? 1.35 : 0.0,
       roughness: 0.35,
-      metalness: 0.65,
+      metalness: 0.55,
+      toneMapped: !isNeon,
     });
-    const roofCyanMat = new THREE.MeshStandardMaterial({
-      color: 0x00f0ff,
-      emissive: new THREE.Color(0x00f0ff),
-      emissiveIntensity: 2.1,
-      roughness: 0.25,
-      toneMapped: false,
+    const crownSecondaryMat = new THREE.MeshStandardMaterial({
+      color: isNeon ? 0xff4fa3 : 0x94a3b8,
+      emissive: new THREE.Color(isNeon ? 0xff4fa3 : 0x000000),
+      emissiveIntensity: isNeon ? 1.25 : 0.0,
+      roughness: 0.35,
+      metalness: 0.55,
+      toneMapped: !isNeon,
     });
-    const roofMagMat = new THREE.MeshStandardMaterial({
-      color: 0xff2a9d,
-      emissive: new THREE.Color(0xff2a9d),
-      emissiveIntensity: 2.0,
-      roughness: 0.25,
-      toneMapped: false,
-    });
-    this.materials.push(towerMat, roofCyanMat, roofMagMat);
+    this.materials.push(crownPrimaryMat, crownSecondaryMat);
 
-    const towerMatrices: THREE.Matrix4[] = [];
-    const cyanRoofMatrices: THREE.Matrix4[] = [];
-    const magRoofMatrices: THREE.Matrix4[] = [];
-    const dummy = new THREE.Object3D();
-
+    // Compute dynamic course bounds so Level 1, Level 2, and Level 3 all get grounded skylines
     let minCourseZ = -340;
     let maxCourseZ = 16;
     let maxDeckTopY = 0;
@@ -233,48 +728,103 @@ export class RoadsideProps {
     }
     const courseCenterX = deckCount > 0 ? centerXSum / deckCount : 0;
 
-    let seed = 42;
-    for (let z = maxCourseZ + 14; z >= minCourseZ - 45; z -= 26) {
-      for (const side of [-1, 1]) {
-        const layers = 2;
-        for (let layer = 0; layer < layers; layer++) {
-          const dist = (layer === 0 ? 44 : 74) + pseudoRand(seed++) * 20;
-          const w = 13 + pseudoRand(seed++) * 14;
-          const d = 13 + pseudoRand(seed++) * 14;
-          const h = (layer === 0 ? 32 : 52) + maxDeckTopY * 0.85 + pseudoRand(seed++) * 48;
-          const x = courseCenterX + side * dist;
-          const zOff = (pseudoRand(seed++) - 0.5) * 14;
-          const baseY = -12;
+    const archetypes = createBuildingArchetypes();
+    for (const a of archetypes) {
+      this.geometries.push(a.facadeGeo, a.structGeo, a.crownGeo);
+    }
 
-          dummy.position.set(x, baseY + h * 0.5, z + zOff);
-          dummy.rotation.set(0, 0, 0);
+    const archMatrices: THREE.Matrix4[][] = [[], [], [], []];
+    const crownPrimaryMatrices: THREE.Matrix4[][] = [[], [], [], []];
+    const crownSecondaryMatrices: THREE.Matrix4[][] = [[], [], [], []];
+    const beaconMatrices: THREE.Matrix4[] = [];
+    const dummy = new THREE.Object3D();
+
+    let seed = 42;
+    const baseY = -14; // grounded well below water surface (-3.4) and seabed (-4.9)
+
+    for (let z = maxCourseZ + 22; z >= minCourseZ - 65; z -= 30) {
+      for (const side of [-1, 1]) {
+        const layers = 3;
+        for (let layer = 0; layer < layers; layer++) {
+          // Keep distant backdrop sparser for cleaner depth separation
+          if (layer === 2 && pseudoRand(seed++) < 0.42) continue;
+
+          const baseDist = layer === 0 ? 44 : layer === 1 ? 76 : 116;
+          const dist = baseDist + pseudoRand(seed++) * (layer === 2 ? 28 : 18);
+          const w = (layer === 0 ? 15 : layer === 1 ? 18 : 24) + pseudoRand(seed++) * 12;
+          const d = (layer === 0 ? 15 : layer === 1 ? 18 : 24) + pseudoRand(seed++) * 12;
+          const hBase = layer === 0 ? 36 : layer === 1 ? 56 : 74;
+          const h = hBase + maxDeckTopY * 0.9 + pseudoRand(seed++) * 52;
+          const x = courseCenterX + side * dist;
+          const zPos = z + (pseudoRand(seed++) - 0.5) * 16;
+
+          const archIdx = Math.floor(pseudoRand(seed++) * archetypes.length) % archetypes.length;
+          const rotStep = Math.floor(pseudoRand(seed++) * 4) * (Math.PI * 0.5);
+
+          dummy.position.set(x, baseY, zPos);
+          dummy.rotation.set(0, rotStep, 0);
           dummy.scale.set(w, h, d);
           dummy.updateMatrix();
-          towerMatrices.push(dummy.matrix.clone());
+          const m = dummy.matrix.clone();
+          archMatrices[archIdx].push(m);
 
-          dummy.position.set(x, baseY + h + 0.45, z + zOff);
-          dummy.scale.set(w, 0.9, d);
-          dummy.updateMatrix();
-          if ((Math.round(seed) + layer) % 2 === 0) {
-            cyanRoofMatrices.push(dummy.matrix.clone());
-          } else {
-            magRoofMatrices.push(dummy.matrix.clone());
+          // Selective crown trim on ~45% of hero towers (reduces noise, boosts realism)
+          const trimRoll = pseudoRand(seed++);
+          if (trimRoll < 0.25) {
+            crownPrimaryMatrices[archIdx].push(m);
+          } else if (trimRoll < 0.44) {
+            crownSecondaryMatrices[archIdx].push(m);
+          }
+
+          // Red aviation obstruction beacon on the tallest towers
+          if (h > 64 + maxDeckTopY * 0.5) {
+            dummy.position.set(x, baseY + h * archetypes[archIdx].beaconHeight, zPos);
+            dummy.rotation.set(0, 0, 0);
+            dummy.scale.set(1, 1, 1);
+            dummy.updateMatrix();
+            beaconMatrices.push(dummy.matrix.clone());
           }
         }
       }
     }
 
-    if (towerMatrices.length > 0) {
-      this.group.add(buildInstancedMesh(towerGeo, towerMat, towerMatrices, false, false));
-    }
-    if (cyanRoofMatrices.length > 0) {
-      this.group.add(buildInstancedMesh(roofTrimGeo, roofCyanMat, cyanRoofMatrices, false, false));
-    }
-    if (magRoofMatrices.length > 0) {
-      this.group.add(buildInstancedMesh(roofTrimGeo, roofMagMat, magRoofMatrices, false, false));
+    // Build instanced batches (strictly low draw calls: 4 facade + 4 struct + crown trims + 1 beacon)
+    for (let i = 0; i < archetypes.length; i++) {
+      const arch = archetypes[i];
+      if (archMatrices[i].length > 0) {
+        this.group.add(buildInstancedMesh(arch.facadeGeo, facadeMats[arch.facadeKind], archMatrices[i], false, !isNeon));
+        this.group.add(buildInstancedMesh(arch.structGeo, darkStructMat, archMatrices[i], false, !isNeon));
+      }
+      if (crownPrimaryMatrices[i].length > 0) {
+        this.group.add(buildInstancedMesh(arch.crownGeo, crownPrimaryMat, crownPrimaryMatrices[i], false, false));
+      }
+      if (crownSecondaryMatrices[i].length > 0) {
+        this.group.add(buildInstancedMesh(arch.crownGeo, crownSecondaryMat, crownSecondaryMatrices[i], false, false));
+      }
     }
 
-    // 2. Sleek neon guardrails & light tubes along every solid deck shoulder
+    if (beaconMatrices.length > 0) {
+      const beaconGeo = new THREE.SphereGeometry(0.58, 6, 6);
+      this.geometries.push(beaconGeo);
+      const beaconMat = new THREE.MeshBasicMaterial({
+        color: isNeon ? new THREE.Color().setRGB(2.6, 0.22, 0.16) : new THREE.Color(0xdc2626),
+        toneMapped: !isNeon,
+      });
+      this.beaconMat = beaconMat;
+      this.materials.push(beaconMat);
+      this.beaconMesh = buildInstancedMesh(beaconGeo, beaconMat, beaconMatrices, false, false);
+      this.group.add(this.beaconMesh);
+    }
+  }
+
+  private buildNeonTrackside(
+    terrain: TerrainData,
+    textures: ProceduralTextureLibrary,
+    setupShadowMaterial: (mat: THREE.MeshStandardMaterial) => void,
+  ): void {
+    const dummy = new THREE.Object3D();
+
+    // Sleek neon guardrails & light tubes along every solid deck shoulder
     const postGeo = new THREE.BoxGeometry(0.18, 1.05, 0.18);
     const tubeGeo = new THREE.BoxGeometry(0.16, 0.18, 6.4);
     this.geometries.push(postGeo, tubeGeo);
@@ -346,7 +896,7 @@ export class RoadsideProps {
       this.group.add(buildInstancedMesh(tubeGeo, magRailMat, magRailMatrices, false, false));
     }
 
-    // 3. Elevated original-text glowing neon billboards flanking the track
+    // Elevated original-text glowing neon billboards flanking the track
     const boardGeo = new THREE.PlaneGeometry(11.5, 5.0);
     const frameGeo = new THREE.BoxGeometry(12.0, 5.5, 0.35);
     const poleGeo = new THREE.CylinderGeometry(0.24, 0.32, 16, 8);
@@ -561,6 +1111,37 @@ export class RoadsideProps {
     if (leafMatrices.length > 0) {
       this.group.add(buildInstancedMesh(leafCardGeo, leafMat, leafMatrices, true, true));
     }
+  }
+
+  /** Applies renderer max anisotropy to all procedural building facade textures for crisp oblique sharpness. */
+  setAnisotropy(anisotropy: number): void {
+    const level = Math.max(1, anisotropy);
+    for (const tex of this.ownedTextures) {
+      if (tex.anisotropy !== level) {
+        tex.anisotropy = level;
+        tex.needsUpdate = true;
+      }
+    }
+  }
+
+  /** Simplifies aviation beacons and facade bump depth when running in Low quality. */
+  setHighQuality(enabled: boolean): void {
+    this.highQuality = enabled;
+    if (this.beaconMesh) {
+      this.beaconMesh.visible = enabled;
+    }
+    for (const mat of this.facadeMaterials) {
+      mat.bumpScale = enabled ? 0.065 : 0.0;
+    }
+  }
+
+  /** Gently pulses rooftop aviation obstruction beacons in High quality mode. */
+  update(elapsedSeconds: number): void {
+    if (!this.highQuality || !this.beaconMesh || !this.beaconMat) return;
+    const pulse = Math.sin(elapsedSeconds * 2.8) > 0.35 ? 1.0 : 0.25;
+    this.beaconMat.opacity = pulse;
+    this.beaconMat.transparent = true;
+    this.beaconMesh.visible = pulse > 0.5;
   }
 
   async loadOptionalGlbProps(urls: string[]): Promise<void> {

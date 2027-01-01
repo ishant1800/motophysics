@@ -75,6 +75,12 @@ export class InputManager {
     return { throttle, brake, steer, rearBrake, resetPressed, restartPressed, pausePressed };
   }
 
+  clearQueued(): void {
+    this.resetQueued = false;
+    this.restartQueued = false;
+    this.pauseQueued = false;
+  }
+
   dispose(): void {
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);

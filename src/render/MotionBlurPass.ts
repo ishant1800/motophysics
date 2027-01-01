@@ -36,15 +36,15 @@ const MOTION_BLUR_SHADER = {
       vec2 aspectVec = vec2(toPixel.x * uAspect, toPixel.y);
       float dist = length(aspectVec);
 
-      // Keep bike & rider crisp in center while streaking rushing terrain & flip periphery
-      float mask = smoothstep(0.08, 0.42, dist);
+      // Wide crisp center window keeping bike, track ahead, billboards, and inner skyline razor-sharp
+      float mask = smoothstep(0.28, 0.62, dist);
       vec2 tangent = vec2(-toPixel.y, toPixel.x);
       vec2 blurDir = (toPixel * uRadialStrength + tangent * uTwistStrength) * mask;
 
-      // Clamp max streak length to keep high-speed motion crisp and legible
+      // Tight max streak length for crisp high-speed clarity
       float len = length(blurDir);
-      if (len > 0.028) {
-        blurDir *= 0.028 / len;
+      if (len > 0.008) {
+        blurDir *= 0.008 / len;
       }
 
       vec4 sum = vec4(0.0);
@@ -86,15 +86,15 @@ export class MotionBlurPass {
   ): void {
     if (!this.pass.enabled) return;
 
-    // Smooth radial streak starting gently above ~3 m/s (11 km/h), peaking at ~26 m/s
-    const speedFactor = Math.min(Math.max((speedMs - 3.0) / 23.0, 0), 1);
-    const radialStrength = speedFactor * speedFactor * 0.048;
+    // Subtle outer-edge radial speed cue (4.4x tighter than before so road/buildings stay sharp)
+    const speedFactor = Math.min(Math.max((speedMs - 6.0) / 20.0, 0), 1);
+    const radialStrength = speedFactor * speedFactor * 0.011;
 
     // Subtle rotational swirl blur during flips / barrel rolls
     const angMag = Math.hypot(angVelX, angVelZ);
     const angFactor = Math.min(Math.max((angMag - 0.8) / 4.2, 0), 1);
     const twistSign = angVelZ >= 0 ? 1 : -1;
-    const twistStrength = angFactor * 0.032 * twistSign;
+    const twistStrength = angFactor * 0.014 * twistSign;
 
     this.pass.uniforms.uCenterUv.value.copy(bikeScreenUv);
     this.pass.uniforms.uRadialStrength.value = radialStrength;
